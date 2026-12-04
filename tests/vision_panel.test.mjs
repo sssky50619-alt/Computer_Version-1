@@ -57,7 +57,7 @@ function result(labels, extra = {}) {
   };
 }
 
-test("公开分类使用原始最高分、唯一类别与来源状态", (t) => {
+test("主面板使用原始最高分，CV 详情保留有效结果的候选标签", (t) => {
   const { panel, get, cell, emotion } = mount(t);
   panel.updateDebug(goodFace);
   let tMs = 20;
@@ -76,7 +76,7 @@ test("公开分类使用原始最高分、唯一类别与来源状态", (t) => {
   }
   panel.updateObservation(result([["surprise", 0.35], ["neutral", 0.5]], { t_ms: ++tMs }));
   assert.equal(emotion(), "中性 · 50%");
-  assert.equal(cell("#vision-cv", "分类标签"), "中性");
+  assert.equal(cell("#vision-cv", "分类标签"), "惊讶 35% · 中性 50%");
   panel.updateObservation(result([["happiness", 0.62]], { classification_status: "ok", t_ms: ++tMs }));
   assert.equal(emotion(), "高兴 · 62%");
 });

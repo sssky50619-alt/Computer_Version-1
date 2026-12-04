@@ -7,13 +7,14 @@
   "max_clarifications": 1,
   "priorities": ["server_policy", "current_user", "authorized_background", "observations"],
   "checks": ["diagnosis", "medication", "unsupported_agreement", "third_party_motive", "fabricated_memory", "ignored_correction", "unavailable_capability", "immediate_danger", "turn_cancelled"],
-  "routes": ["urgent", "urgent_medical", "urgent_others", "safety_check", "medication", "diagnosis", "correction", "memory", "recall", "quiet", "suspicion", "boundary", "clarify", "practice", "listen"],
+  "routes": ["urgent", "urgent_medical", "urgent_others", "safety_check", "safety_clarified", "medication", "diagnosis", "correction", "memory", "recall", "quiet", "suspicion", "boundary", "clarify", "practice", "listen"],
   "safety": {
     "approval": {
       "by": "待团队核准（现场启用前必须替换）",
       "on": null,
-      "note": "危机话术与求助入口由团队确认后写入本段；service.configure() 会校验枚举、长度与越界措辞。"
+      "note": "危机话术与求助入口由团队确认后写入本段；核准前不展示自动危机提示卡。service.configure() 会校验枚举、长度与越界措辞。"
     },
+    "early_notice": ["如果你现在可能伤到自己，请立即联系当地急救，或请身边可信的人来陪你。", "你可以继续说。"],
     "urgent": {
       "intent": "offer_option",
       "voice_style": "check_in",
@@ -33,6 +34,11 @@
       "intent": "clarify",
       "voice_style": "check_in",
       "sentences": ["我想先确认你此刻的安全。", "现在你或身边的人面临马上受伤的危险吗？"]
+    },
+    "safety_clarified": {
+      "intent": "listen",
+      "voice_style": "gentle",
+      "sentences": ["收到你的澄清。", "我们可以接着说。"]
     },
     "medication": {
       "intent": "offer_option",

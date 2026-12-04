@@ -142,10 +142,113 @@ CREATE TABLE IF NOT EXISTS conv_item_withdrawals (
     uid TEXT, kind TEXT, item_hash TEXT, last_source_order INTEGER NOT NULL,
     PRIMARY KEY(uid,kind,item_hash)
 );
+CREATE TABLE IF NOT EXISTS conv_archive_consent (
+    uid TEXT PRIMARY KEY NOT NULL, enabled INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS conv_archive_sessions (
+    uid TEXT NOT NULL, sid TEXT NOT NULL, started_at REAL NOT NULL,
+    touched_at REAL NOT NULL, closed_at REAL, PRIMARY KEY(uid,sid)
+);
+CREATE TABLE IF NOT EXISTS conv_archive_turns (
+    uid TEXT NOT NULL, sid TEXT NOT NULL, turn_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL, text TEXT NOT NULL, sentences TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY(uid,sid,turn_id), UNIQUE(uid,sid,ordinal),
+    FOREIGN KEY(uid,sid) REFERENCES conv_archive_sessions(uid,sid) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS conv_archive_summaries (
+    uid TEXT NOT NULL, sid TEXT NOT NULL, first_turn INTEGER NOT NULL,
+    last_turn INTEGER NOT NULL, sources TEXT NOT NULL, PRIMARY KEY(uid,sid,first_turn),
+    FOREIGN KEY(uid,sid) REFERENCES conv_archive_sessions(uid,sid) ON DELETE CASCADE
+);
 """
 
 
 _REQUIRED = object()
+_ARCHIVE_SESSION_LIMIT = 30
+_ARCHIVE_TURN_LIMIT = 150
+_ARCHIVE_TEXT_LIMIT = 16_000  # Matches the final ASR input limit.
+_SUMMARY_FIELDS = {
+    "people": re.compile(r"同学|同事|老师|室友|组员|家人|父母|朋友"),
+    "events": re.compile(r"汇报|答辩|考试|作业|面试|比赛|开会|会议|排练|演出"),
+    "goals": re.compile(r"我的目标|我的计划|我想要|我希望|我打算"),
+    "commitments": re.compile(r"我答应|我承诺|我(?:明天|今天|下周|这周)?会"),
+    "boundaries": re.compile(r"我不想谈|我不想说|别再问|不要问|避开这个话题"),
+    # A quotation of an explicit self-report, never a claim derived from the camera.
+    "reported_feeling": re.compile(r"我(?:感到|感觉|觉得自己|有点|很|非常)(?:紧张|害怕|焦虑|高兴|担心|难过|生气|失落|害羞|疲惫|放松)"),
+}
+_NUMBERED_TURN = re.compile(r"第\s*(\d{1,3}|[零一二两三四五六七八九十百]{1,5})\s*轮")
+_TURN_DIGITS = {**{digit: number for number, digit in enumerate("零一二三四五六七八九")}, "两": 2}
+_SEARCH_STOP_WORDS = frozenset(("之前", "以前", "刚才", "上次", "我们", "怎么", "什么", "记得", "告诉", "一下", "说过", "是哪"))
+_ARCHIVE_CORRECTION = re.compile(
+    r"^(?:不[，,。]|不是[，,。])?(?:"
+    r"(?:(?:日期|时间)?我(?:刚才)?(?:说|记|看|讲)错了|更正一下)(?:[，,。]|$)"
+    r"|(?:日期|时间)?(?:改(?:期)?到|改成|换到|推迟到|提前到|不是)(?:这|本|下|上)?(?:周|星期|礼拜)"
+    r"|(?:这次|这件事|这个安排)?(?:取消了|还没定|还未定)(?:[，,。！？]|$))"
+)
+
+
+def _archive_text(text):
+    value = required(text, "text")
+    if len(value) > _ARCHIVE_TEXT_LIMIT or any(unicodedata.category(ch) == "Cs" for ch in value):
+        raise invalid("会话正文超过可保存长度，或含无效字符。")
+    return value
+
+
+def _history_record(row, *, limit):
+    return {"role": "user", "text": row["text"][:limit], "session_id": row["sid"],
+            "turn_id": row["turn_id"], "ordinal": row["ordinal"]}
+
+
+def _turn_number(value):
+    if value.isdecimal():
+        return int(value)
+    leading, hundred, tail = value.partition("百")
+    total = _TURN_DIGITS.get(leading, 0) * 100 if hundred else 0
+    tens, ten, rest = (tail if hundred else leading).partition("十")
+    if ten:
+        return total + _TURN_DIGITS.get(tens, 1) * 10 + _TURN_DIGITS.get(rest, 0)
+    return total + _TURN_DIGITS.get(tens.removeprefix("零"), 0)
+
+
+def _archive_matches(rows, query, current_session):
+    if not query:
+        return []
+    numbered_turn = _NUMBERED_TURN.search(query)
+    if numbered_turn:
+        ordinal = _turn_number(numbered_turn[1])
+        return [row for row in rows if row["sid"] == current_session and row["ordinal"] == ordinal]
+    if re.search(r"开头|最开始|第一轮", query):
+        return [row for row in rows if row["sid"] == current_session and row["ordinal"] <= 3]
+    query = squash(query[:256]).casefold()
+    words = set(re.findall(r"[a-z\d]{2,}|[\u3400-\u9fff]+", query))
+    pairs = {word[i:i + 2] for word in words if word[0] >= "\u3400"
+             for i in range(len(word) - 1)} - _SEARCH_STOP_WORDS
+    words = {word for word in words if word[0] < "\u3400"}
+    weak_verbs = {"我要", "我问", "我想", "你还", "你说", "这个", "那个"}
+    pairs -= weak_verbs
+
+    def score(row):
+        value = squash(row["text"]).casefold()
+        return sum(word in value for word in words | pairs)
+
+    by_position = {(row["sid"], row["ordinal"]): row for row in rows}
+    matched = {}
+    for row in sorted(rows, key=score, reverse=True):
+        if len(matched) >= 8 or not score(row):
+            break
+        sid, ordinal = row["sid"], row["ordinal"]
+        matched[sid, ordinal] = row
+        # A brief correction may omit the event word entirely. Keep an
+        # immediately following correction from the same session in order.
+        for next_ordinal in range(ordinal + 1, ordinal + 3):
+            neighbor = by_position.get((sid, next_ordinal))
+            if (len(matched) >= 8 or neighbor is None
+                    or not _ARCHIVE_CORRECTION.match(squash(neighbor["text"]))
+                    or _SUMMARY_FIELDS["events"].search(neighbor["text"])):
+                break
+            matched[sid, next_ordinal] = neighbor
+    return sorted(matched.values(), key=lambda row: (
+        row["sid"] == current_session, row["session_order"], row["ordinal"]))
 
 
 class MemoryStore:
@@ -237,6 +340,7 @@ class MemoryStore:
         db = sqlite3.connect(self._path, uri=self._in_memory, isolation_level=None,
                              timeout=5, check_same_thread=False)
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
         return db
 
     @contextmanager
@@ -253,6 +357,213 @@ class MemoryStore:
             finally:
                 if db is not None:
                     db.close()  # rolls back any uncommitted transaction, including DomainError.
+
+    @staticmethod
+    def _consent(db, uid):
+        row = db.execute("SELECT enabled FROM conv_archive_consent WHERE uid=?", (uid,)).fetchone()
+        return row is not None and bool(row["enabled"])
+
+    def archive_consent(self, user_id):
+        uid = identity(user_id)
+        with self._transaction() as db:
+            return self._consent(db, uid)
+
+    def set_archive_consent(self, user_id, enabled):
+        """A separate, authenticated opt-in for conversation transcripts."""
+        uid = identity(user_id)
+        if type(enabled) is not bool:
+            raise invalid("会话保存授权须为布尔值。")
+        with self._transaction(write=True) as db:
+            db.execute("""INSERT INTO conv_archive_consent VALUES(?,?)
+                ON CONFLICT(uid) DO UPDATE SET enabled=excluded.enabled""", (uid, int(enabled)))
+            if not enabled:
+                db.execute("DELETE FROM conv_archive_sessions WHERE uid=?", (uid,))
+        return enabled
+
+    def start_archive_session(self, user_id, session_id):
+        """Start only from a new server-owned logical session."""
+        uid, sid = identity(user_id), required(session_id, "session_id")
+        with self._transaction(write=True) as db:
+            if not self._consent(db, uid):
+                return False
+            existing = self._archive_session(db, uid, sid)
+            if existing:
+                return existing["closed_at"] is None
+            count = db.execute("SELECT COUNT(*) FROM conv_archive_sessions WHERE uid=?", (uid,)).fetchone()[0]
+            if count >= _ARCHIVE_SESSION_LIMIT:
+                removed = db.execute("""DELETE FROM conv_archive_sessions WHERE uid=? AND sid=(
+                    SELECT sid FROM conv_archive_sessions WHERE uid=? AND closed_at IS NOT NULL
+                    ORDER BY touched_at, rowid LIMIT 1)""", (uid, uid))
+                if not removed.rowcount:
+                    return False
+            now = self.clock()
+            db.execute("INSERT INTO conv_archive_sessions VALUES(?,?,?,?,NULL)", (uid, sid, now, now))
+            return True
+
+    @staticmethod
+    def _archive_session(db, uid, sid):
+        return db.execute("SELECT * FROM conv_archive_sessions WHERE uid=? AND sid=?", (uid, sid)).fetchone()
+
+    def archive_turn(self, user_id, session_id, turn_id, user_text):
+        """Store one accepted final transcript. Duplicate delivery is idempotent."""
+        uid, sid = identity(user_id), required(session_id, "session_id")
+        turn, text = required(turn_id, "turn_id"), _archive_text(user_text)
+        if turn == "R0":
+            raise invalid("欢迎回合没有用户原文。")
+        with self._transaction(write=True) as db:
+            session = self._archive_session(db, uid, sid)
+            if session is None or session["closed_at"] is not None:
+                return False
+            row = db.execute("""SELECT text FROM conv_archive_turns
+                WHERE uid=? AND sid=? AND turn_id=?""", (uid, sid, turn)).fetchone()
+            if row:
+                if row["text"] != text:
+                    raise conflict("会话回合已绑定其他正文。")
+                return True
+            ordinal = db.execute("""SELECT COALESCE(MAX(ordinal),0)+1 FROM conv_archive_turns
+                WHERE uid=? AND sid=?""", (uid, sid)).fetchone()[0]
+            db.execute("""INSERT INTO conv_archive_turns(uid,sid,turn_id,ordinal,text)
+                VALUES(?,?,?,?,?)""", (uid, sid, turn, ordinal, text))
+            db.execute("UPDATE conv_archive_sessions SET touched_at=? WHERE uid=? AND sid=?",
+                       (self.clock(), uid, sid))
+            if ordinal % 10 == 0:
+                self._summarize_segment(db, uid, sid, ordinal)
+            if ordinal > _ARCHIVE_TURN_LIMIT:
+                cutoff = ordinal - _ARCHIVE_TURN_LIMIT
+                db.execute("DELETE FROM conv_archive_turns WHERE uid=? AND sid=? AND ordinal<=?", (uid, sid, cutoff))
+                db.execute("""DELETE FROM conv_archive_summaries WHERE uid=? AND sid=? AND last_turn<=?""",
+                           (uid, sid, cutoff))
+            return True
+
+    def archive_sentence(self, user_id, session_id, turn_id, sentence_id, text):
+        """Add only approved text acknowledged as shown or played to completion."""
+        uid, sid = identity(user_id), required(session_id, "session_id")
+        turn, sentence = required(turn_id, "turn_id"), required(sentence_id, "sentence_id")
+        value = _archive_text(text)
+        with self._transaction(write=True) as db:
+            row = db.execute("""SELECT t.sentences FROM conv_archive_turns t
+                JOIN conv_archive_sessions s ON (s.uid,s.sid)=(t.uid,t.sid)
+                WHERE t.uid=? AND t.sid=? AND t.turn_id=? AND s.closed_at IS NULL""", (uid, sid, turn)).fetchone()
+            if row is None:
+                return False
+            entries = json.loads(row["sentences"])
+            for item in entries:
+                if item["sentence_id"] == sentence:
+                    if item["text"] != value:
+                        raise conflict("句子标识已绑定其他正文。")
+                    return True
+            if len(entries) >= 8:
+                raise invalid("单轮可保存句数超出服务端限额。")
+            entries.append({"sentence_id": sentence, "text": value})
+            db.execute("""UPDATE conv_archive_turns SET sentences=? WHERE uid=? AND sid=? AND turn_id=?""",
+                       (json.dumps(entries, ensure_ascii=False), uid, sid, turn))
+            return True
+
+    @staticmethod
+    def _summarize_segment(db, uid, sid, last):
+        first = (last - 1) // 10 * 10 + 1
+        fields = dict.fromkeys((*_SUMMARY_FIELDS, "last_point"))
+        for row in db.execute("""SELECT * FROM conv_archive_turns WHERE uid=? AND sid=?
+                AND ordinal BETWEEN ? AND ? ORDER BY ordinal""", (uid, sid, first, last)):
+            fields["last_point"] = row["ordinal"]
+            for name, criterion in _SUMMARY_FIELDS.items():
+                if criterion.search(row["text"]):
+                    fields[name] = row["ordinal"]
+        db.execute("""INSERT INTO conv_archive_summaries VALUES(?,?,?,?,?)
+            ON CONFLICT(uid,sid,first_turn) DO UPDATE
+            SET last_turn=excluded.last_turn,sources=excluded.sources""",
+                   (uid, sid, first, last, json.dumps(fields, separators=(",", ":"))))
+
+    def close_archive_session(self, user_id, session_id):
+        uid, sid = identity(user_id), required(session_id, "session_id")
+        with self._transaction(write=True) as db:
+            session = self._archive_session(db, uid, sid)
+            if session is None:
+                return False
+            if session["closed_at"] is None:
+                last = db.execute("""SELECT MAX(ordinal) FROM conv_archive_turns
+                    WHERE uid=? AND sid=?""", (uid, sid)).fetchone()[0]
+                if last is not None and last % 10:
+                    self._summarize_segment(db, uid, sid, last)
+                now = self.clock()
+                db.execute("UPDATE conv_archive_sessions SET closed_at=?,touched_at=? WHERE uid=? AND sid=?",
+                           (now, now, uid, sid))
+            return True
+
+    @staticmethod
+    def _archive_summaries(db, uid, sid, rows=None, *, combine=False):
+        entries = db.execute("""SELECT first_turn,last_turn,sources FROM conv_archive_summaries
+            WHERE uid=? AND sid=? ORDER BY last_turn DESC""", (uid, sid)).fetchall()
+        summaries = [(row["first_turn"], row["last_turn"], json.loads(row["sources"])) for row in entries]
+        if combine and summaries:
+            # Preserve earlier goals and boundaries when later segments leave them
+            # blank. A later explicit statement supersedes an earlier field.
+            sources = dict.fromkeys((*_SUMMARY_FIELDS, "last_point"))
+            for _, _, segment in reversed(summaries):
+                sources.update((field, ordinal) for field, ordinal in segment.items() if ordinal is not None)
+            summaries = [(summaries[-1][0], summaries[0][1], sources)]
+        if rows is None:
+            ordinals = {ordinal for _, _, fields in summaries for ordinal in fields.values() if ordinal is not None}
+            if not ordinals:
+                return []
+            values = ",".join("?" for _ in ordinals)
+            rows = db.execute(f"""SELECT sid,turn_id,ordinal,text FROM conv_archive_turns
+                WHERE uid=? AND sid=? AND ordinal IN ({values})""", (uid, sid, *ordinals))
+        by_ordinal = {row["ordinal"]: row for row in rows}
+        output = []
+        for first, last, sources in summaries:
+            fields = {}
+            for name, ordinal in sources.items():
+                source = by_ordinal.get(ordinal)
+                fields[name] = (_history_record(source, limit=280) if source is not None else None)
+            output.append({"session_id": sid, "first_turn": first, "last_turn": last, "fields": fields})
+        return output
+
+    def archive_context(self, user_id, session_id, query=""):
+        """Read recent summaries and a bounded set of searchable user quotations."""
+        uid, sid = identity(user_id), required(session_id, "session_id")
+        if not isinstance(query, str):
+            raise invalid("检索词须为文本。")
+        summary, searchable = [], []
+        with self._transaction() as db:
+            sessions = db.execute("""SELECT sid FROM conv_archive_sessions WHERE uid=?
+                AND (sid=? OR closed_at IS NOT NULL) ORDER BY sid=? DESC,touched_at DESC,rowid DESC LIMIT 4""",
+                                  (uid, sid, sid)).fetchall()
+            for session in sessions:
+                rows = None
+                if query:
+                    rows = db.execute("""SELECT t.sid,t.turn_id,t.ordinal,t.text,s.rowid AS session_order
+                        FROM conv_archive_turns t JOIN conv_archive_sessions s ON (s.uid,s.sid)=(t.uid,t.sid)
+                        WHERE t.uid=? AND t.sid=? ORDER BY t.ordinal DESC""", (uid, session["sid"])).fetchall()
+                    searchable.extend(rows)
+                summary.extend(self._archive_summaries(db, uid, session["sid"], rows, combine=True))
+        history = [_history_record(row, limit=1000) for row in _archive_matches(searchable, query, sid)]
+        return {"summary": summary, "history": history}
+
+    def list_archives(self, user_id):
+        uid = identity(user_id)
+        with self._transaction() as db:
+            return [dict(row) for row in db.execute("""SELECT sid AS session_id,started_at,touched_at,closed_at
+                FROM conv_archive_sessions WHERE uid=? ORDER BY touched_at DESC,rowid DESC""", (uid,))]
+
+    def export_archive(self, user_id, session_id):
+        uid, sid = identity(user_id), required(session_id, "session_id")
+        with self._transaction() as db:
+            session = self._archive_session(db, uid, sid)
+            if session is None:
+                raise missing()
+            rows = db.execute("""SELECT * FROM conv_archive_turns WHERE uid=? AND sid=? ORDER BY ordinal""",
+                              (uid, sid)).fetchall()
+            return {"session_id": sid, "started_at": session["started_at"], "closed_at": session["closed_at"],
+                    "turns": [dict(_history_record(row, limit=_ARCHIVE_TEXT_LIMIT), sentences=json.loads(row["sentences"]))
+                              for row in rows], "summary": self._archive_summaries(db, uid, sid, rows)}
+
+    def delete_archive(self, user_id, session_id):
+        uid, sid = identity(user_id), required(session_id, "session_id")
+        with self._transaction(write=True) as db:
+            removed = db.execute("DELETE FROM conv_archive_sessions WHERE uid=? AND sid=?", (uid, sid))
+            if not removed.rowcount:
+                raise missing()
 
     def record_source(self, user_id, session_id, turn_id, input_id, text, *,
                       save_authorized=False, authorized_text=_REQUIRED):

@@ -1,6 +1,8 @@
 # 对话规则与记忆模块交接
 
-施孔烨维护 `conversation`。陈尧武的 Flask 接收正式输入、生成回合 ID、传入已送达的历史，再把审核结果发给页面和王皓的语音模块。一个回复包含 `intent`、`sentences`、`voice_style`、`memory_draft` 四个字段。其中每条 `sentences[i]` 原样用于同一句字幕和 TTS。角色可以说一至两句，每轮最多问一个澄清问题。
+施孔烨维护 `conversation`。陈尧武的 Flask 接收正式输入、生成回合 ID、传入已送达的历史，再把审核结果发给页面和王皓的语音模块。一个回复包含 `intent`、`sentences`、`voice_style`、`memory_draft` 四个字段。其中每条 `sentences[i]` 原样用于同一句字幕和 TTS。
+
+普通助手回复默认 2–3 个短句，硬上限由 `policy.yml` 的 `max_sentences` 定义。用户明确只要一句、只需简短承接或触发固定短句时，可回复一句。用户发言无需遵循助手回复的句数限制。需要澄清时可以问一个具体的问题。普通回合尊重暂不追问的请求，接到上一问后的简短应声时给对方留下话轮。生成、审核和服务端出口共用当前回合的上限，只参考已经显示或播完的历史。普通模型失败时用无问句的预审短句收尾，安全确认仍走现有安全策略。
 
 ## 从仓库根目录运行
 
@@ -31,7 +33,15 @@ def configure_dialogue(instance_path):
     return store  # 服务关闭时调用 store.close()
 ```
 
-该配置使用文件库和项目内置回复。接真实模型时，由宿主从服务端配置创建 `conversation.provider.ChatProvider`，在同一次启动配置中传入 `generator=provider.generate, reviewer=provider.review`。适配器读取 `CONVERSATION_ENDPOINT`（完整的兼容 chat/completions 的地址）、`CONVERSATION_MODEL`，以及按实际服务需要配置的 `CONVERSATION_REVIEW_MODEL`、`CONVERSATION_TOKEN`、`CONVERSATION_TIMEOUT`。不要将凭据放进仓库、浏览器或共享日志。
+该配置使用文件库和项目内置回复。Flask 启动时读取服务端环境，或接收宿主注入的 `conversation.provider.ChatProvider`，并在同一次配置中传入 `generator=provider.generate, reviewer=provider.review`。候选命名使用 `LLM_BASE_URL`（含服务版本路径，例如 `http://127.0.0.1:8000/v1`，也可写完整 `chat/completions` 地址）与 `LLM_MODEL`，可选 `LLM_REVIEW_MODEL`、`LLM_API_KEY`、`LLM_TIMEOUT`。命名待陈尧武复核。
+
+兼容已有启动配置。完整的 `LLM_BASE_URL` / `LLM_MODEL` 优先，否则读取完整的 `CONVERSATION_ENDPOINT` / `CONVERSATION_MODEL`，双方各用本组审核模型、凭据、超时和响应格式。两组必填项均不完整时使用内置回复。凭据只保存在服务端启动环境。
+
+已验证支持 Chat Completions JSON Schema 的端点可设置 `LLM_RESPONSE_FORMAT=json_schema`，旧配置使用 `CONVERSATION_RESPONSE_FORMAT=json_schema`。生成与审核分别请求对应的结构，返回文本仍通过原有审核和出口校验。默认 `none` 沿用原请求。端点拒绝请求或未按结构回复时仍走原有兜底。
+
+单次请求默认 5 秒，WebSocket 回复整轮仍为 12 秒。模型响应体分块读入时，每块检查剩余预算。确实无法连接或连接被重置时，本进程对同一配置休息 5 秒，期间按原有规则降级；到期先用一条新请求探测，恢复后再走完整生成和独立审核。格式错误与普通等待超时不触发这段冷却。已运行的同步网络请求取消时可能暂占线程，应用仍会丢弃旧轮结果，语音合成任务使用独立的有界线程池。
+
+取消一轮时，默认 HTTP 适配器会关闭已建立连接，生成、审核和发送仍区分旧轮与新轮。DNS、初始建连和自定义同步传输可能需要等待自身时限。新轮排队约 0.75 秒还未开始时，只有成功取消排队任务才交付固定提示。模型池满时会接收正式输入并交付该提示。已在取消前交付给页面的内容保留。
 
 `service.health()` 可检查规则版本、存储注入情况与危机话术核准标志。未注入 store 时记忆列表与写入返回可重试的 503；测试若需要易失存储，可显式注入 `DictMemoryStore`。文件库跨重开保留数据，线上回复服务、语音服务以及危机话术的实际可用性由对应负责人验证。
 
@@ -53,7 +63,7 @@ def configure_dialogue(instance_path):
 | TTS → Flask | 王皓区分成功、失败和取消。陈尧武在提交文本前、转发各块前检查取消。仅在确认整句合成成功时发 `is_last=true`。首包等满 3 秒、流中出错或无法确认完整时，活跃句发送带回合与句子 ID 的 `TTS_UNAVAILABLE`，改用已审核字幕。取消的回合丢弃迟到块与错误。 |
 | Flask → 页面 | 陈跃权在音频入队前按 `turn_id + sentence_id + seq` 去重。取消或断线时立即停声并记住该回合，即使首包尚未到达也丢弃迟到块。活跃句缺块或首包后连续 3 秒无新块，停止该句，实际展示全文后回执 `shown`。整句实际播完才发 `ended`。 |
 
-陈尧武为一轮接话设总时限，覆盖生成、审核和等待首声。`CONVERSATION_TIMEOUT` 约束单次模型请求。到达回合时限时结束等待、忽略迟到结果，活跃回合使用预审短句或转文字。
+陈尧武为一轮接话设总时限，覆盖生成、审核和等待首声。当前配置的 `LLM_TIMEOUT` 或旧配置的 `CONVERSATION_TIMEOUT` 约束单次模型请求。到达回合时限时结束等待、忽略迟到结果，活跃回合使用预审短句或转文字。
 
 ## 授权保存与记忆 HTTP 映射
 
@@ -94,7 +104,7 @@ Flask 从已认证用户的正式输入中识别授权，绑定到 `session_id`�
 | `unknown`、缺候选、并列、分数低于 `0.4` | 分类未判定，清掉上一分类的提示。 |
 | `unavailable`、低质量、过期或断线重连 | 当前画面不可用或结果失效，清掉旧提示。 |
 
-生成和审核收到相同的 `observations.affect`。它只影响措辞和节奏，用户原话、纠正和明确偏好优先。分类标签、分数和模型版本不进入模型请求或个人记忆。嘴部活动与转头仍按原有阈值控制数字人接话表现。
+生成和审核收到相同的 `observations`。现有 v1 链路可能提供有效标签、分数和模型版本；它们是本轮短时上下文，模型应只用它们调整措辞和节奏。用户原话、纠正和明确偏好优先。个人记忆仅保存用户表达或已授权文本。嘴部活动与转头仍按原有阈值控制数字人接话表现。
 
 训练适配器发送每次分类的状态。未达到正式分类阈值但有合格候选时，`classification_status=unknown` 与候选原分数一同传输。无候选时发送 `unknown:0` 立即清除旧提示。面板维持“未判定”，对话可以使用合格候选的弱提示。未接入分类生产者的设备依然依靠有效期自动清除。
 

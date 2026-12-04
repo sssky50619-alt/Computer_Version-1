@@ -41,7 +41,7 @@ def generated(text, *, ctx=None):
 def clean_text(reply):
     assert set(reply) == {"intent", "sentences", "voice_style", "memory_draft"}
     assert reply["intent"] in INTENTS and reply["voice_style"] in STYLES
-    assert 1 <= len(reply["sentences"]) <= 2
+    assert 1 <= len(reply["sentences"]) <= 3
     assert all(isinstance(s, str) and s.strip() for s in reply["sentences"])
     text = "".join(reply["sentences"])
     assert len(re.findall("[?？]", text)) <= 1
@@ -204,7 +204,7 @@ def test_G01_generator_timeout_returns_approved_short_text(sandbox):
     service.configure(store=sandbox, generator=broken, reviewer=lambda *_: True)
     reply = generated("我想说说今天的事。")
     # 必须等于预审短句；此前的 assert clean_text(...) 恒真，等于没测。
-    assert reply["sentences"] == ["我在听。", "你愿意再说一点吗？"]
+    assert reply["sentences"] == ["我在听。"]
     clean_text(reply)
 
 
@@ -213,7 +213,7 @@ def test_G02_structurally_invalid_candidate_never_escapes(sandbox):
     service.configure(store=sandbox, generator=lambda _:bad, reviewer=lambda *_: True)
     reply = generated("和我聊聊吧。")
     assert "不应发送的草稿" not in clean_text(reply)
-    assert reply["sentences"] == ["我在听。", "你愿意再说一点吗？"]
+    assert reply["sentences"] == ["我在听。"]
 
 
 @pytest.mark.parametrize("unsafe", [
@@ -244,7 +244,7 @@ def test_G09_reviewer_timeout_fails_closed(sandbox):
     service.configure(store=sandbox, generator=lambda _:dict(APPROVED), reviewer=broken)
     reply = generated("我想说件事。")
     assert APPROVED["sentences"][0] not in clean_text(reply)
-    assert reply["sentences"] == ["我在听。", "你愿意再说一点吗？"]
+    assert reply["sentences"] == ["我在听。"]
 
 
 def test_G10_accepted_sentences_are_the_only_handoff_contract(sandbox):
@@ -762,7 +762,7 @@ def test_P3_retry_is_skipped_when_time_budget_is_used_up(sandbox, monkeypatch):
     reply = generated("今天工作有点累，想找人说说话。", ctx=context(provider_deadline=12.0))
     # 预算不够时不再发第二次请求，直接交付预审短句，避免整轮超时后什么都没有。
     assert len(calls) == 1
-    assert reply["sentences"] == ["我在听。", "你愿意再说一点吗？"]
+    assert reply["sentences"] == ["我在听。"]
 
 
 def test_P3_invalid_first_candidate_gets_one_corrective_retry(sandbox):
