@@ -17,7 +17,9 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
 from replay_contract import validate_message  # noqa: E402
-from wanghao.voice.asr import AsrUnavailable, create_backend, open_stream  # noqa: E402
+from wanghao.voice.asr import (  # noqa: E402
+    MAX_VOICE_TEXT_CHARS, AsrUnavailable, FixtureBackend, Utterance, create_backend, open_stream,
+)
 from wanghao.voice.asr.errors import AsrError  # noqa: E402
 
 CATALOG = json.loads((ROOT / "contracts" / "events.v1.json").read_text("utf-8"))
@@ -165,6 +167,288 @@ def test_energy_vad_splits_segments_and_allocates_new_input_ids():
         assert start != finals[1][0]
 
 
+@pytest.mark.parametrize(("options", "short_pause_ms", "endpoint_ms"), [
+    ({}, 600, 700),
+    ({"end_silence_ms": 1000}, 800, 1000),
+])
+def test_pause_keeps_short_hesitations_open_and_commits_at_endpoint(options, short_pause_ms, endpoint_ms):
+    events = Events()
+    backend = FixtureBackend([Utterance(("正在说",), "同一次发言")], partial_every_blocks=1)
+    with open_stream("S", events.on_transcript, backend=backend, on_speech=events.on_speech,
+                     **options) as stream:
+        seq, _ = feed_blocks(stream, 0, 10, amplitude=3000)
+        seq, _ = feed_blocks(stream, seq, short_pause_ms // 20)
+        seq, _ = feed_blocks(stream, seq, 2, amplitude=3000)
+        assert stream.flush(2)
+        assert not any(row[2] for row in events.transcripts)
+        seq, _ = feed_blocks(stream, seq, endpoint_ms // 20 - 1)
+        assert stream.flush(2)
+        assert not any(row[2] for row in events.transcripts)
+        feed_blocks(stream, seq, 1)
+        assert stream.flush(2)
+        assert [row[1] for row in events.transcripts if row[2]] == ["同一次发言"]
+        assert [state for state, _, _ in events.speech] == [True, False]
+
+
+def test_progress_uses_pcm_time_and_only_publishes_the_current_stable_revision():
+    events = []
+    backend = FixtureBackend([Utterance(("旧稿", "新稿", "新稿"), "新终稿")], partial_every_blocks=1)
+    with open_stream("S", lambda *args: events.append(("transcript", *args)), backend=backend,
+                     vad_threshold=0.01, min_speech_ms=20, pre_roll_ms=20, end_silence_ms=400) as stream:
+        stream.set_turn_observers(lambda *args: events.append(("progress", *args)), None)
+        feed_blocks(stream, 0, 13, amplitude=3000)
+        assert stream.flush(2)
+        assert not any(event[0] == "progress" for event in events)  # 220 ms after revision
+        feed_blocks(stream, 13, 1, amplitude=3000)  # 240 ms, still speaking
+        assert stream.flush(2)
+        speech_id = events[0][1]
+        assert events[-1] == ("progress", speech_id, "新稿", 280, 0, False)
+        feed_blocks(stream, 14, 23)
+        assert stream.flush(2)
+        assert [entry for entry in events if entry[0] == "progress"] == [
+            ("progress", speech_id, "新稿", 280, 0, False),
+            ("progress", speech_id, "新终稿", 280, 400, True),
+        ]
+        assert events[-1] == ("transcript", speech_id, "新终稿", True)
+        assert events[-2][0] == "progress"  # authoritative metadata precedes the formal input
+
+
+def test_connector_pause_can_resume_in_same_input_then_end_on_normal_silence():
+    events, progress = Events(), []
+
+    class VoicedFixture(FixtureBackend):
+        def accept(self, audio):
+            return super().accept(audio) if any(audio) else ""
+
+    backend = VoicedFixture([Utterance(("我想说但是", "我想说但是还有下文"), "完整原话"),
+                             Utterance(("下一轮",), "下一轮")], partial_every_blocks=1)
+    with open_stream("S", events.on_transcript, backend=backend, min_speech_ms=20, pre_roll_ms=40) as stream:
+        stream.set_turn_observers(lambda *args: progress.append(args), lambda text: text.endswith("但是"))
+        feed_blocks(stream, 0, 1)  # pre-roll: the silent block adds no voiced time
+        feed_blocks(stream, 1, 1, amplitude=3000)
+        feed_blocks(stream, 2, 60)  # 1200 ms; the unfinished connector holds the turn
+        assert stream.flush(2)
+        assert not any(row[2] for row in events.transcripts)
+        first_id = events.transcripts[0][0]
+        assert progress == [(first_id, "我想说但是", 20, 240, False)]
+        feed_blocks(stream, 62, 1, amplitude=3000)
+        feed_blocks(stream, 63, 34)
+        assert stream.flush(2)
+        assert not any(row[2] for row in events.transcripts)
+        feed_blocks(stream, 97, 1)
+        assert stream.flush(2)
+        assert progress[-1] == (first_id, "完整原话", 40, 700, True)
+        assert [row for row in events.transcripts if row[2]] == [(first_id, "完整原话", True)]
+        feed_blocks(stream, 98, 1, amplitude=3000)
+        feed_blocks(stream, 99, 35)
+        assert stream.flush(2)
+        assert progress[-1][0] != first_id
+        assert progress[-1][1:] == ("下一轮", 20, 700, True)
+
+
+@pytest.mark.parametrize(("base_ms", "expected_ms"), [(700, 1800), (2000, 2000)])
+def test_unfinished_connector_has_bounded_endpoint_hold(base_ms, expected_ms):
+    events, progress = Events(), []
+    backend = FixtureBackend([Utterance(("但是",), "但是")], partial_every_blocks=1)
+    with open_stream("S", events.on_transcript, backend=backend, min_speech_ms=20, pre_roll_ms=20,
+                     end_silence_ms=base_ms, max_backlog_ms=3000) as stream:
+        stream.set_turn_observers(lambda *args: progress.append(args), lambda text: text.endswith("但是"))
+        feed_blocks(stream, 0, 1, amplitude=3000)
+        last_seq = expected_ms // 20
+        feed_blocks(stream, 1, last_seq - 1)
+        assert stream.flush(2)
+        assert not any(row[2] for row in events.transcripts)
+        feed_blocks(stream, last_seq, 1)
+        assert stream.flush(2)
+        assert progress[-1][1:] == ("但是", 20, expected_ms, True)
+        assert [row[1] for row in events.transcripts if row[2]] == ["但是"]
+
+
+def test_zero_threshold_synthetic_cap_has_no_false_acoustic_evidence():
+    events, progress = Events(), []
+    with open_stream("S", events.on_transcript, backend="fixture", min_speech_ms=20,
+                     pre_roll_ms=20, max_segment_ms=400, partial_every_blocks=1) as stream:
+        stream.set_turn_observers(lambda *args: progress.append(args), lambda _: True)
+        feed_blocks(stream, 0, 20)  # Synthetic default counts zero PCM as speech only for fixture timing.
+        assert stream.flush(2)
+        assert [row[1] for row in events.transcripts if row[2]] == ["我想先说一件事。"]
+        assert len(progress) == 1 and progress[0][2:] == (0, 400, True)
+        with pytest.raises(RuntimeError):
+            stream.set_turn_observers(None, None)
+
+
+def test_empty_decoder_final_revokes_unconfirmed_revision_before_its_stability_window():
+    events, progress = Events(), []
+    backend = FixtureBackend([Utterance(("还想说但是",), "")], partial_every_blocks=1)
+    with open_stream("S", events.on_transcript, backend=backend, on_error=events.on_error,
+                     min_speech_ms=20, pre_roll_ms=20, end_silence_ms=400, max_segment_ms=100) as stream:
+        stream.set_turn_observers(lambda *args: progress.append(args), lambda text: text.endswith("但是"))
+        feed_blocks(stream, 0, 5, amplitude=3000)  # Decoder final corrects the provisional text to empty.
+        feed_blocks(stream, 5, 20)
+        assert stream.flush(2)
+        input_id = events.transcripts[0][0]
+        assert progress == [(input_id, "", 100, 0, False)]
+        assert not any(row[2] for row in events.transcripts)
+        assert [event[0] for event in events.errors] == ["ASR_UNAVAILABLE"]
+
+
+def test_rollover_retracts_stable_text_once_and_accepts_a_corrected_same_id_final():
+    events, progress = Events(), []
+    backend = FixtureBackend([
+        Utterance(("我想说但是",), ""), Utterance((), ""), Utterance(("请听我讲",), "请听我讲完。"),
+    ], partial_every_blocks=1)
+    with open_stream("S", events.on_transcript, backend=backend, on_error=events.on_error,
+                     min_speech_ms=20, pre_roll_ms=20, end_silence_ms=120, max_segment_ms=400) as stream:
+        stream.set_turn_observers(lambda *args: progress.append(args), lambda text: text.endswith("但是"))
+        feed_blocks(stream, 0, 13, amplitude=3000)
+        assert stream.flush(2)
+        input_id = events.transcripts[0][0]
+        assert progress == [(input_id, "我想说但是", 260, 0, False)]
+        feed_blocks(stream, 13, 27, amplitude=3000)  # Two consecutive empty authoritative chunks.
+        assert stream.flush(2)
+        assert progress[1:] == [(input_id, "", 400, 0, False)]
+        assert not any(row[2] for row in events.transcripts)
+        feed_blocks(stream, 40, 1, amplitude=3000)
+        feed_blocks(stream, 41, 6)
+        assert stream.flush(2)
+        assert progress[-1] == (input_id, "请听我讲完。", 820, 120, True)
+        assert [row for row in events.transcripts if row[2]] == [(input_id, "请听我讲完。", True)]
+        assert not events.errors
+
+
+def test_rollovers_preserve_audio_repetitions_and_one_turn_until_real_pause():
+    class RecordingFixture(FixtureBackend):
+        def __init__(self):
+            super().__init__([
+                Utterance(("猜",), "重复"), Utterance(("重",), "重复"), Utterance(("结",), "结尾"),
+            ], partial_every_blocks=1)
+            self.blocks = []
+
+        def accept(self, audio):
+            self.blocks.append(audio)
+            return super().accept(audio)
+
+    backend, events = RecordingFixture(), Events()
+    with open_stream("S", events.on_transcript, backend=backend, on_speech=events.on_speech,
+                     vad_threshold=0.01, min_speech_ms=20, pre_roll_ms=20,
+                     end_silence_ms=60, max_segment_ms=100) as stream:
+        # Two decoder rollovers, including one 20-ms hesitation inside speech.
+        amplitudes = [3000] * 5 + [0] + [3100] * 4 + [3200, 0, 0]
+        for seq, amplitude in enumerate(amplitudes):
+            stream.feed(pcm(20, amplitude), seq, seq * 20)
+        assert stream.flush(2)
+        assert not [row for row in events.transcripts if row[2]]
+        assert [state for state, _, _ in events.speech] == [True]
+        assert [text for _, text, _ in events.transcripts] == [
+            "猜", "重复", "重复重复", "重复重复结",
+        ]
+        seq = len(amplitudes)
+        stream.feed(pcm(20), seq, seq * 20)  # exactly 60 ms of silence
+        assert stream.flush(2)
+        assert [row[1] for row in events.transcripts if row[2]] == ["重复重复结尾"]
+        assert len({row[0] for row in events.transcripts}) == 1
+        assert [state for state, _, _ in events.speech] == [True, False]
+        assert backend.blocks == [pcm(20, amplitude) for amplitude in [*amplitudes, 0]]
+
+
+def test_unrecognized_voiced_turn_reports_once_at_real_pause_and_can_retry():
+    events = Events()
+    backend = FixtureBackend([
+        Utterance(("未确认的暂稿",), ""), Utterance((), ""), Utterance((), "重说成功"),
+    ], partial_every_blocks=1)
+    with open_stream("S", events.on_transcript, backend=backend, on_error=events.on_error,
+                     vad_threshold=0.01, min_speech_ms=20, pre_roll_ms=20,
+                     end_silence_ms=40, max_segment_ms=60) as stream:
+        feed_blocks(stream, 0, 5)  # Idle silence never starts a voiced turn.
+        feed_blocks(stream, 5, 6, amplitude=3000)  # Two empty decoder finals.
+        assert stream.flush(2)
+        assert not events.errors
+        assert [row[1] for row in events.transcripts] == ["未确认的暂稿"]
+        feed_blocks(stream, 11, 6)
+        assert stream.flush(2)
+        assert not any(row[2] for row in events.transcripts)
+        assert events.errors == [("ASR_UNAVAILABLE", "这段语音没有识别出文字，请再说一次，或改用文字。", True)]
+        assert stream.available
+        feed_blocks(stream, 17, 1, amplitude=3000)
+        feed_blocks(stream, 18, 2)
+        assert stream.flush(2)
+        assert [row[1] for row in events.transcripts if row[2]] == ["重说成功"]
+        assert len(events.errors) == 1
+
+
+def test_exact_voice_limit_and_simultaneous_silence_and_chunk_boundary():
+    half = "🙂" * (MAX_VOICE_TEXT_CHARS // 2)
+    events = Events()
+    backend = FixtureBackend([Utterance((), half), Utterance((), half), Utterance((), "新话轮")])
+    with open_stream("S", events.on_transcript, backend=backend, on_error=events.on_error,
+                     vad_threshold=0.01, min_speech_ms=20, pre_roll_ms=20,
+                     end_silence_ms=40, max_segment_ms=60) as stream:
+        feed_blocks(stream, 0, 4, amplitude=3000)
+        feed_blocks(stream, 4, 2)
+        assert stream.flush(2)
+        first, = [row for row in events.transcripts if row[2]]
+        assert first[1] == half + half
+        feed_blocks(stream, 6, 1, amplitude=3000)
+        feed_blocks(stream, 7, 2)
+        assert stream.flush(2)
+        second = [row for row in events.transcripts if row[2]][1]
+        assert second[0] != first[0] and second[1] == "新话轮"
+        assert not events.errors
+
+
+def test_silence_only_tail_finishes_committed_words_and_gap_discards_unfinished_prefix():
+    events = Events()
+    backend = FixtureBackend([Utterance((), word) for word in ("第一轮", "缺包前", "新内容")])
+    with open_stream("S", events.on_transcript, backend=backend, on_error=events.on_error,
+                     vad_threshold=0.01, min_speech_ms=20, pre_roll_ms=20,
+                     end_silence_ms=40, max_segment_ms=60) as stream:
+        feed_blocks(stream, 0, 3, amplitude=3000)
+        feed_blocks(stream, 3, 2)  # No voiced samples after the first rollover.
+        feed_blocks(stream, 5, 3, amplitude=3000)
+        assert stream.flush(2)
+        assert [row[1] for row in events.transcripts if row[2]] == ["第一轮"]
+        discarded_id = next(row[0] for row in events.transcripts if row[1] == "缺包前")
+        feed_blocks(stream, 9, 1, amplitude=3000)  # Missing seq 8 invalidates that turn.
+        feed_blocks(stream, 10, 2)
+        assert stream.flush(2)
+        finals = [row for row in events.transcripts if row[2]]
+        assert [row[1] for row in finals] == ["第一轮", "新内容"]
+        assert all(row[0] != discarded_id for row in finals)
+        assert [row[0] for row in events.errors] == ["AUDIO_GAP"]
+
+
+@pytest.mark.parametrize("excess_in_partial", [False, True])
+def test_oversized_voice_discards_entire_turn_until_pause(excess_in_partial):
+    limit = "字" * MAX_VOICE_TEXT_CHARS
+    backend = FixtureBackend([
+        Utterance((), limit), Utterance(("多",) if excess_in_partial else (), "多"),
+        Utterance((), "重新开始"),
+    ], partial_every_blocks=1)
+    events = Events()
+    with open_stream("S", events.on_transcript, backend=backend, on_speech=events.on_speech,
+                     on_error=events.on_error, vad_threshold=0.01, min_speech_ms=20,
+                     pre_roll_ms=20, end_silence_ms=40, max_segment_ms=60) as stream:
+        feed_blocks(stream, 0, 10, amplitude=3000)
+        assert stream.flush(2)
+        assert [code for code, _, _ in events.errors] == ["INVALID_EVENT"]
+        assert not [row for row in events.transcripts if row[2]]
+        assert all(len(row[1]) <= MAX_VOICE_TEXT_CHARS for row in events.transcripts)
+        assert [state for state, _, _ in events.speech] == [True]
+        old_id = events.transcripts[0][0]
+        # A dropped packet, followed by continued speech, is not a real pause.
+        feed_blocks(stream, 12, 4, amplitude=3000)
+        feed_blocks(stream, 16, 2)
+        assert stream.flush(2)
+        assert not [row for row in events.transcripts if row[2]]
+        assert [state for state, _, _ in events.speech] == [True, False]
+        feed_blocks(stream, 18, 1, amplitude=3000)
+        feed_blocks(stream, 19, 2)
+        assert stream.flush(2)
+        new_id, new_text, _ = next(row for row in events.transcripts if row[2])
+        assert new_id != old_id and new_text == ("多" if excess_in_partial else "重新开始")
+        assert [code for code, _, _ in events.errors] == ["INVALID_EVENT", "AUDIO_GAP"]
+
+
 def test_sequence_gap_resets_segment_and_reports_audio_gap():
     events = Events()
     with open_stream(
@@ -252,6 +536,62 @@ class GatedBackend:
 
     def close(self) -> None:
         return None
+
+
+def test_request_close_drops_queue_while_inference_finishes_and_closes_backend_once():
+    class ClosingBackend(GatedBackend):
+        def __init__(self):
+            super().__init__()
+            self.accepted = []
+            self.closed_on = []
+            self.finished_close = threading.Event()
+
+        def accept(self, audio):
+            self.accepted.append(threading.current_thread())
+            super().accept(audio)
+            return "迟到的原话"
+
+        def close(self):
+            self.closed_on.append(threading.current_thread())
+            self.finished_close.set()
+
+    backend, events = ClosingBackend(), Events()
+    stream = open_stream("S", events.on_transcript, backend=backend, on_error=events.on_error,
+                         min_speech_ms=20, pre_roll_ms=20)
+    try:
+        feed_blocks(stream, 0, 1, amplitude=3000)
+        assert backend.entered.wait(2)
+        feed_blocks(stream, 1, 4, amplitude=3000)
+        closer = threading.Thread(target=stream.request_close)
+        closer.start()
+        closer.join(1)
+        assert not closer.is_alive()
+        assert stream.stats["pending_blocks"] == 0
+        assert not backend.finished_close.is_set()
+        with pytest.raises(RuntimeError, match="closed"):
+            stream.feed(pcm(20), 5, 100)
+        backend.release.set()
+        assert backend.finished_close.wait(2)  # request_close alone schedules cleanup.
+        stream.close()
+        stream.close()
+        assert len(backend.accepted) == 1 and backend.closed_on == backend.accepted
+        assert not events.transcripts and not events.errors
+    finally:
+        backend.release.set()
+        stream.close()
+
+
+def test_worker_callback_can_close_its_own_stream():
+    closed_from_callback = threading.Event()
+
+    def on_transcript(*_):
+        stream.close()
+        closed_from_callback.set()
+
+    with open_stream("S", on_transcript, backend="fixture", min_speech_ms=20,
+                     pre_roll_ms=20, partial_every_blocks=1) as stream:
+        feed_blocks(stream, 0, 1)
+        assert closed_from_callback.wait(2)
 
 
 def test_backlog_drops_pending_audio_without_blocking_feed():
@@ -508,14 +848,33 @@ def test_funasr_adapter_chunks_at_600ms_and_flushes_the_tail(monkeypatch):
     assert load_kwargs[0]["model_revision"] == "test"
     assert backend.model_version == "fake-paraformer@test"
 
-    # A build that returns the whole sentence so far must not duplicate text.
+    # The pinned streaming model returns incremental text, including deliberate repetitions.
     backend.reset()
     model.calls.clear()
-    model.script = ["我想", "我想先说"]
+    model.script = ["我想", "我想", "先说"]
     assert backend.accept(pcm(600)) == "我想"
-    assert backend.accept(pcm(600)) == "我想先说"
+    assert backend.accept(pcm(600)) == "我想我想"
+    assert backend.accept(pcm(100)) == "我想我想"
+    assert backend.finish() == "我想我想先说"
+    assert model.calls == [(9600, False), (9600, False), (1600, True)]
     backend.close()
     assert backend.finish() == ""
+
+    # Some builds return a revision of the entire decoder window. Preserve
+    # edits even when the new text does not begin with the preceding hypothesis.
+    cumulative = create_backend(
+        "funasr", model="fake-paraformer", model_revision="test",
+        device="cpu", result_mode="cumulative",
+    )
+    model.calls.clear()
+    model.script = ["我想", "我想先说", "", "我们先说。"]
+    assert cumulative.accept(pcm(600)) == "我想"
+    assert cumulative.accept(pcm(600)) == "我想先说"
+    assert cumulative.accept(pcm(600)) == "我想先说"
+    assert cumulative.accept(pcm(100)) == "我想先说"
+    assert cumulative.finish() == "我们先说。"
+    assert model.calls == [(9600, False), (9600, False), (9600, False), (1600, True)]
+    cumulative.close()
 
 
 def test_funasr_backend_reports_missing_dependencies():

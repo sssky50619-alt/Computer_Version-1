@@ -24,7 +24,7 @@ import importlib.util
 import os
 import threading
 from dataclasses import dataclass
-from typing import Protocol, Sequence, runtime_checkable
+from typing import Literal, Protocol, Sequence, runtime_checkable
 
 from .errors import AsrUnavailable
 
@@ -154,7 +154,10 @@ class FunAsrBackend:
         chunk_size: tuple[int, int, int] = (0, 10, 5),
         encoder_chunk_look_back: int = 4,
         decoder_chunk_look_back: int = 1,
+        result_mode: Literal["incremental", "cumulative"] = "incremental",
     ) -> None:
+        if result_mode not in ("incremental", "cumulative"):
+            raise ValueError("result_mode must be incremental or cumulative")
         missing = _missing_modules()
         if missing:
             raise AsrUnavailable(
@@ -170,6 +173,7 @@ class FunAsrBackend:
         self._chunk_size = tuple(chunk_size)
         self._encoder_chunk_look_back = encoder_chunk_look_back
         self._decoder_chunk_look_back = decoder_chunk_look_back
+        self._result_mode = result_mode
         # FunASR's streaming example: chunk_size[1] * 960 samples at 16 kHz.
         self._chunk_samples = max(1, self._chunk_size[1] * 960)
         self._chunk_bytes = self._chunk_samples * 2
@@ -273,12 +277,12 @@ class FunAsrBackend:
         part = (result[0].get("text") or "").strip()
         if not part:
             return
-        # FunASR's streaming example concatenates per-chunk text, while some
-        # builds return the whole sentence so far. Support both shapes.
-        if part.startswith(self._text):
+        # Text overlap cannot distinguish a cumulative revision from repeated
+        # words in an incremental result. The adapter selects the model's mode.
+        if self._result_mode == "cumulative":
             self._text = part
-        elif not self._text.endswith(part):
-            self._text = f"{self._text}{part}"
+        else:
+            self._text += part
 
     def close(self) -> None:
         self.reset()

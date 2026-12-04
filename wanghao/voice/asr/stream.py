@@ -35,8 +35,11 @@ from .errors import AsrError, AsrUnavailable
 TranscriptCallback = Callable[[str, str, bool], None]
 SpeechCallback = Callable[[bool, int, float], None]
 ErrorCallback = Callable[[str, str, bool], None]
+TurnProgressCallback = Callable[[str, str, int, int, bool], None]
 
 SAMPLE_RATE = 16000
+DEFAULT_END_SILENCE_MS = 700
+MAX_VOICE_TEXT_CHARS = 16000
 AUDIO_GAP = "AUDIO_GAP"
 ASR_UNAVAILABLE = "ASR_UNAVAILABLE"
 
@@ -51,12 +54,27 @@ class _Block:
     seq: int
     t_ms: int
     samples: int
+    voiced: bool = False
 
 
 @dataclass(slots=True)
 class _Segment:
     input_id: str
     samples: int = 0
+    committed: str = ""
+    chunk_has_voice: bool = True
+    discarding: bool = False
+    voiced_samples: int = 0
+    silence_samples: int = 0
+    partial_since: int | None = None
+    hold_endpoint: bool = False
+
+    def record_audio(self, block: _Block) -> None:
+        if block.voiced:
+            self.voiced_samples += block.samples
+            self.silence_samples = 0
+        else:
+            self.silence_samples += block.samples
 
 
 def _rms_level(pcm: bytes) -> float:
@@ -93,7 +111,7 @@ class AsrStream:
         vad_threshold: float = 0.01,
         min_speech_ms: int = 120,
         pre_roll_ms: int = 150,
-        end_silence_ms: int = 700,
+        end_silence_ms: int = DEFAULT_END_SILENCE_MS,
         max_segment_ms: int = 20000,
         max_backlog_ms: int = 2000,
         logger: Optional[logging.Logger] = None,
@@ -126,12 +144,17 @@ class AsrStream:
         self._on_transcript = on_transcript
         self._on_speech = on_speech
         self._on_error = on_error
+        self._on_progress: TurnProgressCallback | None = None
+        self._hold_endpoint: Callable[[str], bool] | None = None
+        self._observers_set = False
         self._logger = logger or logging.getLogger("voice.asr")
 
         self._vad_threshold = float(vad_threshold)
         self._min_speech_samples = sample_rate * min_speech_ms // 1000
         self._pre_roll_samples_limit = sample_rate * pre_roll_ms // 1000
         self._end_silence_samples = sample_rate * end_silence_ms // 1000
+        self._held_silence_samples = sample_rate * max(end_silence_ms, 1800) // 1000
+        self._stable_partial_samples = sample_rate * 240 // 1000
         self._max_segment_samples = sample_rate * max_segment_ms // 1000
         self._max_backlog_samples = sample_rate * max_backlog_ms // 1000
 
@@ -173,6 +196,23 @@ class AsrStream:
         self._worker.start()
 
     # ------------------------------------------------------------------ public
+
+    def set_turn_observers(
+        self, on_progress: TurnProgressCallback | None, hold_endpoint: Callable[[str], bool] | None,
+    ) -> None:
+        """Install optional local turn observers once, before the first PCM block.
+
+        Progress carries (input_id, text, voiced_ms, trailing_silence_ms, is_final).
+        Empty nonfinal text retracts the provisional text for that same input.
+        Both callbacks run on the decoder worker and should return promptly.
+        """
+        if any(callback is not None and not callable(callback) for callback in (on_progress, hold_endpoint)):
+            raise TypeError("turn observers must be callable or None")
+        with self._cond:
+            if self._observers_set or self._closed or self._pending or self._busy or self._last_seq is not None:
+                raise RuntimeError("install turn observers once before feeding audio")
+            self._on_progress, self._hold_endpoint = on_progress, hold_endpoint
+            self._observers_set = True
 
     def feed(self, pcm: bytes, seq: int, t_ms: int) -> None:
         """Queue one ordered PCM block (non-blocking).
@@ -228,8 +268,8 @@ class AsrStream:
                 self._cond.wait(remaining)
             return True
 
-    def close(self) -> None:
-        """Discard pending audio and stop the worker; safe to call twice."""
+    def request_close(self) -> None:
+        """Stop accepting PCM and discard queued blocks without waiting for inference."""
 
         with self._cond:
             if self._closed:
@@ -238,16 +278,17 @@ class AsrStream:
             self._pending.clear()
             self._pending_samples = 0
             self._cond.notify_all()
+
+    def close(self) -> None:
+        """Request shutdown and wait at most two seconds for worker-owned cleanup."""
+        self.request_close()
+        if threading.current_thread() is self._worker:
+            return
         self._worker.join(timeout=2.0)
         if self._worker.is_alive():
             self._logger.warning(
                 "ASR worker for session %s did not stop in 2 s", self.session_id
             )
-            return
-        try:
-            self._backend.close()
-        except Exception:  # pragma: no cover - defensive
-            self._logger.exception("closing ASR backend failed")
 
     @property
     def available(self) -> bool:
@@ -278,6 +319,16 @@ class AsrStream:
     # ------------------------------------------------------------------ worker
 
     def _run(self) -> None:
+        try:
+            self._process_pending()
+        finally:
+            # The worker alone owns the decoder, including when a caller's join times out.
+            try:
+                self._backend.close()
+            except Exception:  # pragma: no cover - defensive
+                self._logger.exception("closing ASR backend failed")
+
+    def _process_pending(self) -> None:
         while True:
             with self._cond:
                 while not self._pending and not self._closed:
@@ -310,10 +361,10 @@ class AsrStream:
                 # Only duplicate/stale blocks were dropped; no audio was lost.
                 backlog_gap = False
             else:
-                self._reset_segment()
+                self._reset_after_gap()
                 self._emit_error(AUDIO_GAP, BACKLOG_MESSAGE, True)
         elif self._last_seq is not None and block.seq != self._last_seq + 1:
-            self._reset_segment()
+            self._reset_after_gap()
             self._emit_error(AUDIO_GAP, GAP_MESSAGE, True)
         self._last_seq = block.seq
 
@@ -322,6 +373,9 @@ class AsrStream:
         self._last_t_ms = block.t_ms
         level = _rms_level(block.pcm)
         voiced = level >= self._vad_threshold
+        # Zero threshold is reserved for synthetic timing; pure zero PCM still
+        # contributes no acoustic speech evidence to the optional observer.
+        block.voiced = level >= (self._vad_threshold or 0.01)
 
         if self._segment is None:
             self._push_pre_roll(block)
@@ -331,21 +385,34 @@ class AsrStream:
             if self._speech_run_samples == 0:
                 self._speech_onset_t_ms = block.t_ms
             self._speech_run_samples += block.samples
-            if self._speech_run_samples >= self._min_speech_samples:
-                self._activate(block, level)
+            if self._speech_run_samples < self._min_speech_samples:
+                return
+            self._activate(block, level)
+        else:
+            self._segment.record_audio(block)
+            if voiced:
+                self._last_voice_sample = self._clock_samples
+                self._segment.chunk_has_voice = True
+            self._segment.samples += block.samples
+            if not self._segment.discarding:
+                self._accept(block)
+        segment = self._segment
+        if self._closed or segment is None:
             return
-
-        self._accept(block)
-        if self._segment is None:  # the backend failed and reset the segment
+        silence_limit = (self._held_silence_samples if segment.hold_endpoint and not segment.discarding
+                         else self._end_silence_samples)
+        paused = self._clock_samples - self._last_voice_sample >= silence_limit
+        capped = segment.samples >= self._max_segment_samples
+        # A zero VAD threshold is the legacy synthetic mode: even zero PCM is voiced.
+        if paused or (capped and self._vad_threshold == 0):
+            self._finish_chunk(block.t_ms, end_turn=True)
             return
-        self._segment.samples += block.samples
-        if voiced:
-            self._last_voice_sample = self._clock_samples
-        if (
-            self._segment.samples >= self._max_segment_samples
-            or self._clock_samples - self._last_voice_sample >= self._end_silence_samples
-        ):
-            self._finalize(block.t_ms)
+        if capped and not segment.discarding:
+            self._finish_chunk(block.t_ms, end_turn=False)
+        if (self._segment is segment and segment.partial_since is not None and segment.voiced_samples
+                and not segment.discarding and self._clock_samples - segment.partial_since >= self._stable_partial_samples):
+            segment.partial_since = None
+            self._notify_progress(self._partial_text, False)
 
     def _push_pre_roll(self, block: _Block) -> None:
         self._pre_roll.append(block)
@@ -358,20 +425,20 @@ class AsrStream:
             oldest = self._pre_roll.popleft()
             self._pre_roll_samples -= oldest.samples
 
+    def _reset_after_gap(self) -> None:
+        if self._segment is not None and self._segment.discarding:
+            # Missing PCM cannot count as confirmed silence after an overflow.
+            self._last_voice_sample = self._clock_samples
+        else:
+            self._reset_segment()
+
     def _activate(self, block: _Block, level: float) -> None:
         self._segment = _Segment(input_id=self._new_input_id())
+        onset_samples = self._speech_run_samples if self._vad_threshold > 0 else 0
         self._partial_text = ""
         self._speech_run_samples = 0
         self._bump("segments")
-        try:
-            self._backend.reset()
-        except AsrError as exc:
-            self._backend_failed(exc)
-            return
-        except Exception as exc:
-            self._backend_failed(
-                AsrUnavailable(f"识别后端重置失败：{exc}", retryable=True, fatal=False)
-            )
+        if not self._start_decoder_chunk():
             return
         self._emit_speech(True, self._speech_onset_t_ms, level)
         self._last_voice_sample = self._clock_samples
@@ -379,9 +446,28 @@ class AsrStream:
         self._pre_roll.clear()
         self._pre_roll_samples = 0
         for item in pre_roll:
-            if self._disabled or self._segment is None:
+            if self._closed or self._disabled or self._segment is None or self._segment.discarding:
                 return
+            self._segment.samples += item.samples
+            self._segment.record_audio(item)
             self._accept(item)
+        # A short pre-roll may omit the beginning of the VAD onset window.
+        if self._segment is not None:
+            self._segment.voiced_samples = max(self._segment.voiced_samples, onset_samples)
+
+    def _start_decoder_chunk(self) -> bool:
+        if self._closed:
+            return False
+        try:
+            self._backend.reset()
+            return True
+        except AsrError as exc:
+            self._backend_failed(exc)
+        except Exception as exc:
+            self._backend_failed(
+                AsrUnavailable(f"识别后端重置失败：{exc}", retryable=True, fatal=False)
+            )
+        return False
 
     def _accept(self, block: _Block) -> None:
         try:
@@ -395,18 +481,44 @@ class AsrStream:
             )
             return
         text = (text or "").strip()
+        if not self._closed and text and self._segment.chunk_has_voice:
+            self._publish_partial(self._turn_text(text))
+
+    def _turn_text(self, suffix: str) -> str:
+        segment = self._segment
+        if len(segment.committed) + len(suffix) > MAX_VOICE_TEXT_CHARS:
+            # Keep VAD active until the real pause. A truncated suffix must never
+            # become the next input or start a model turn.
+            segment.discarding = True
+            segment.committed = self._partial_text = ""
+            self._clear_decoder()
+            self._bump("errors")
+            self._emit_error("INVALID_EVENT", f"这段语音超过 {MAX_VOICE_TEXT_CHARS} 字，未提交。请停顿后分段重说。", True)
+            return ""
+        return segment.committed + suffix
+
+    def _publish_partial(self, text: str) -> None:
         if not text or text == self._partial_text:
             return
         self._partial_text = text
+        segment = self._segment
+        if self._on_progress is not None:
+            segment.partial_since = self._clock_samples
+        if self._hold_endpoint is not None and self._vad_threshold > 0:
+            try:
+                segment.hold_endpoint = bool(self._hold_endpoint(text))
+            except Exception:
+                segment.hold_endpoint = False
+                self._logger.exception("hold_endpoint callback failed")
         self._bump("partials")
         self._emit_transcript(text, False)
 
-    def _finalize(self, t_ms: int) -> None:
+    def _finish_chunk(self, t_ms: int, *, end_turn: bool) -> None:
         segment = self._segment
-        if segment is None:
-            return
         try:
-            text = (self._backend.finish() or "").strip()
+            suffix = ""
+            if segment.chunk_has_voice and not segment.discarding:
+                suffix = (self._backend.finish() or "").strip()
         except AsrError as exc:
             self._backend_failed(exc)
             return
@@ -415,11 +527,32 @@ class AsrStream:
                 AsrUnavailable(f"识别后端异常：{exc}", retryable=True, fatal=False)
             )
             return
-        if text:
-            self._bump("finals")
-            self._emit_transcript(text, True)
-        self._emit_speech(False, t_ms, 0.0)
-        self._reset_segment(notify_speech=False)
+        if self._closed:
+            return
+        text = "" if segment.discarding else self._turn_text(suffix)
+        if end_turn:
+            if text:
+                self._bump("finals")
+                self._notify_progress(text, True)
+                self._emit_transcript(text, True)
+            elif not segment.discarding and self._vad_threshold > 0:
+                self._bump("errors")
+                self._emit_error(ASR_UNAVAILABLE, "这段语音没有识别出文字，请再说一次，或改用文字。", True)
+            self._emit_speech(False, t_ms, 0.0)
+            self._reset_segment(notify_speech=False)
+        elif not segment.discarding:
+            segment.committed = text
+            segment.samples = 0
+            segment.chunk_has_voice = False
+            if text:
+                self._publish_partial(text)
+            elif self._partial_text:
+                # An empty authoritative chunk invalidates its earlier hypothesis.
+                self._partial_text = ""
+                segment.partial_since = None
+                segment.hold_endpoint = False
+                self._notify_progress("", False)
+            self._start_decoder_chunk()
 
     def _reset_segment(self, *, notify_speech: bool = True) -> None:
         if self._segment is not None and notify_speech:
@@ -430,8 +563,13 @@ class AsrStream:
         self._speech_onset_t_ms = 0
         self._pre_roll.clear()
         self._pre_roll_samples = 0
+        self._clear_decoder()
+
+    def _clear_decoder(self) -> None:
         # Reset is best-effort here: a broken backend must not recurse into
         # _backend_failed -> _reset_segment.
+        if self._closed:
+            return
         try:
             self._backend.reset()
         except Exception:
@@ -465,9 +603,19 @@ class AsrStream:
 
     # --------------------------------------------------------------- callbacks
 
+    def _notify_progress(self, text: str, is_final: bool) -> None:
+        if self._closed or self._on_progress is None:
+            return
+        segment = self._segment
+        try:
+            self._on_progress(segment.input_id, text, segment.voiced_samples * 1000 // self.sample_rate,
+                              segment.silence_samples * 1000 // self.sample_rate, is_final)
+        except Exception:
+            self._logger.exception("on_progress callback failed")
+
     def _emit_transcript(self, text: str, is_final: bool) -> None:
         segment = self._segment
-        if segment is None or not text:
+        if self._closed or segment is None or not text:
             return
         try:
             self._on_transcript(segment.input_id, text, is_final)
@@ -475,7 +623,7 @@ class AsrStream:
             self._logger.exception("on_transcript callback failed")
 
     def _emit_speech(self, active: bool, t_ms: int, level: float) -> None:
-        if self._on_speech is None:
+        if self._closed or self._on_speech is None:
             return
         try:
             self._on_speech(active, int(t_ms), max(0.0, min(1.0, float(level))))
@@ -483,6 +631,8 @@ class AsrStream:
             self._logger.exception("on_speech callback failed")
 
     def _emit_error(self, code: str, message: str, retryable: bool) -> None:
+        if self._closed:
+            return
         if self._on_error is None:
             self._logger.warning("%s: %s", code, message)
             return
@@ -503,7 +653,7 @@ def open_stream(
     vad_threshold: Optional[float] = None,
     min_speech_ms: int = 120,
     pre_roll_ms: int = 150,
-    end_silence_ms: int = 700,
+    end_silence_ms: int = DEFAULT_END_SILENCE_MS,
     max_segment_ms: Optional[int] = None,
     max_backlog_ms: int = 2000,
     partial_every_blocks: int = 10,

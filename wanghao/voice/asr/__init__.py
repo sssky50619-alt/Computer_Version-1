@@ -16,8 +16,10 @@ from .errors import AsrError, AsrUnavailable
 from .stream import (
     ASR_UNAVAILABLE,
     AUDIO_GAP,
+    MAX_VOICE_TEXT_CHARS,
     SAMPLE_RATE,
     AsrStream,
+    TurnProgressCallback,
     open_stream,
 )
 
@@ -34,7 +36,9 @@ __all__ = [
     "FUNASR_MODEL_REVISION",
     "FixtureBackend",
     "FunAsrBackend",
+    "MAX_VOICE_TEXT_CHARS",
     "SAMPLE_RATE",
+    "TurnProgressCallback",
     "Utterance",
     "create_backend",
     "open_stream",

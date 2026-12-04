@@ -74,8 +74,15 @@ stream.close()
 - 每个逻辑会话持有一份 `stream`，重连沿用；`close()` 会丢弃未处理音频和当前分段。
 - `feed()` 只入队，不做推理，不会阻塞 WebSocket 收包线程。回调都在**一个工作线程**
   上执行；回调里只应向发送队列投递，不要同步调用 `flush()`/`close()`。
-- 临时转写 `is_final=false` 直接覆盖字幕；最终转写 `is_final=true` 每段最多一次。
-  同一段的两次临时转写和最终转写共用同一个 `input_id`。
+- 同一轮的累计临时转写 `is_final=false` 覆盖字幕。用户停顿达标后发一次
+  最终转写 `is_final=true`。内部识别窗口结束时保留同一 `input_id` 并继续接收语音。
+- Flask 可在首次送入 PCM 前调用 `set_turn_observers(on_progress, hold_endpoint)`。进度回调接收
+  `(input_id, text, voiced_ms, silence_ms, is_final)`。临时文字稳定 240 毫秒时按修订通知一次，最终转写前通知一次。
+  显示安全提示和正式转写走各自的事件。若 `hold_endpoint(text)` 返回真，将默认尾静音窗口延至 1.8 秒。
+- 解码器撤回已显示的临时转写时，进度回调会收到同一输入编号及空文本，`is_final=false`。
+  网页只撤回匹配的草稿。关闭麦克风调用 `request_close()`，丢弃待处理音频，当前推理返回后释放后端。
+- 单轮语音转写缓存上限为 16,000 字符。超限报可重试的 `INVALID_EVENT`，等当前发言
+  结束后再接收下一轮，防止仅提交部分语意。
 - 语音 ID 由服务端生成，形如 `A<16 hex>`，与浏览器文字输入（如 `I1`）区分。
 - `on_speech` 来自 120 ms 能量 VAD，比 FunASR 的 600 ms 首个临时结果快，适合先做
   “用户开口”候选；是否停声仍由前端播放状态和集成层决定。
@@ -93,8 +100,8 @@ stream.close()
 | `vad_threshold` | fixture `0.0` / 真实 `0.01` | 归一化 RMS；安静房间可降到 0.006，嘈杂环境先测底噪 |
 | `min_speech_ms` | `120` | 连续有声达到该时长才开段，用于 `on_speech` 候选 |
 | `pre_roll_ms` | `150` | 开段时补送的前置音频，避免吞掉第一个字 |
-| `end_silence_ms` | `700` | 尾静音达到该值才给最终转写；句中的短停顿仍属同一段 |
-| `max_segment_ms` | fixture `2000` / 真实 `20000` | 超长连续说话强制切段，防缓存无限增长 |
+| `end_silence_ms` | `700` | 普通尾静音达到该值才给最终转写。明确未说完时由端点回调延长到至少 1800 ms |
+| `max_segment_ms` | fixture `2000` / 真实 `20000` | 真实识别在窗口边界结算并继续接收同一轮。默认 fixture 按窗口返回固定测试转写 |
 | `max_backlog_ms` | `2000` | 上行音频积压上限，与网络接口一致 |
 | `partial_every_blocks` | `10` | 仅 fixture：每 10 块输出一次临时转写 |
 
@@ -108,6 +115,8 @@ stream.close()
 - `model_revision="v2.0.4"`，600 ms 解码块（`chunk_size=(0, 10, 5)`），
   `encoder_chunk_look_back=4`、`decoder_chunk_look_back=1`。
 - 16 kHz 音频按 10 × 960 样本一块送入；同一进程内模型只加载一次，多会话推理串行。
+- 按 [FunASR 流式 Paraformer 示例](https://github.com/modelscope/FunASR/blob/main/examples/industrial_data_pretraining/paraformer/README.md#speech-recognition-streaming) 拼接各识别块的新增文本，连续重复的词也保留。
+- 如果部署侧确认后端返回当前解码窗口的完整修订，可用 `create_backend("funasr", result_mode="cumulative")` 创建后端，并传入 `open_stream(..., backend=后端)`。此模式用每次非空结果覆盖旧假设，避免重复拼接。
 - 首个临时结果约在 600 ms 之后，因此插话候选以 `on_speech` 为准。
 
 安装（同一项目 `.venv`；先装 PyTorch，再装 ASR 依赖）：
