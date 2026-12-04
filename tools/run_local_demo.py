@@ -10,7 +10,7 @@ Windows、macOS、Linux 共用这一个入口：
     python start-psyche.py --no-open       # 只启动，不开浏览器
     python start-psyche.py --check         # 只检查 Python 依赖，不启动
     python start-psyche.py --port 8421     # 指定端口（被占用则报错）
-    python start-psyche.py --no-creds      # 不读凭据，使用内置短句
+    python start-psyche.py --no-creds      # 用内置短句启动文字联调
 
 也可以直接双击仓库根目录的 start-psyche.cmd（Windows）或
 start-psyche.command（macOS）。
@@ -104,13 +104,12 @@ def configure(creds: Path | None) -> bool:
     # 这个入口就是本机演示的权威配置：直接覆盖，而不是 setdefault。
     # 否则从旧终端启动时会继承上一次调试留下的 endpoint/model，CSV 配的
     # qwen-plus/qwen-flash 静默失效，又会出现“模型没生效”的假象。
-    os.environ["CONVERSATION_ENDPOINT"] = (
-        base.rstrip("/") + "/compatible-mode/v1/chat/completions"
-    )
-    os.environ["CONVERSATION_MODEL"] = "qwen-plus"
-    os.environ["CONVERSATION_REVIEW_MODEL"] = "qwen-flash"
-    os.environ["CONVERSATION_TOKEN"] = key
-    os.environ["CONVERSATION_TIMEOUT"] = "25"
+    os.environ["LLM_BASE_URL"] = base.rstrip("/") + "/compatible-mode/v1"
+    os.environ["LLM_MODEL"] = "qwen-plus"
+    os.environ["LLM_REVIEW_MODEL"] = "qwen-flash"
+    os.environ["LLM_API_KEY"] = key
+    os.environ["LLM_TIMEOUT"] = "25"
+    os.environ.setdefault("LLM_RESPONSE_FORMAT", os.getenv("CONVERSATION_RESPONSE_FORMAT", "none"))
     return True
 
 
@@ -158,7 +157,7 @@ def check_dependencies() -> bool:
     try:
         __import__("dashscope")
     except ModuleNotFoundError:
-        print("提示：未安装 dashscope，云端对话/TTS 不可用；页面仍可用内置短句。")
+        print("提示：未安装 dashscope，云端 TTS 不可用。")
         print(f"  {sys.executable} -m pip install dashscope")
     else:
         print("依赖检查通过：Flask / WebSocket / DashScope 可用。")
@@ -168,7 +167,7 @@ def check_dependencies() -> bool:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--creds", help="控制台导出的 DashScope 凭据 CSV；不传就自动找桌面 CSV")
-    parser.add_argument("--no-creds", action="store_true", help="不读取凭据，使用内置短句")
+    parser.add_argument("--no-creds", action="store_true", help="使用内置回复的文字联调，关闭模型和语音服务")
     parser.add_argument("--port", type=int, default=None, help=f"监听端口；默认 {DEFAULT_PORT}，被占用时自动顺延")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--open", dest="open_browser", action="store_true", default=True, help="启动后打开浏览器（默认）")
@@ -179,15 +178,16 @@ def main() -> None:
     if args.check:
         raise SystemExit(0 if check_dependencies() else 1)
 
-    creds = None if args.no_creds else discover_creds(args.creds)
-    try:
-        enabled = configure(creds)
-    except SystemExit as exc:
-        # 桌面上可能有同名但不是 DashScope 的 CSV；不要因此让整个页面起不来。
-        print(f"凭据读取失败：{exc}；将使用内置短句继续启动。", file=sys.stderr)
-        creds, enabled = None, False
-    # ASR 预热失败只影响麦克风，文字输入和摄像头不受影响；app 会自己降级。
-    os.environ.setdefault("VOICE_ASR_BACKEND", "funasr")
+    creds, enabled = None, False
+    if not args.no_creds:
+        creds = discover_creds(args.creds)
+        try:
+            enabled = configure(creds)
+        except SystemExit as exc:
+            # 桌面上可能有同名但不是 DashScope 的 CSV；按服务端环境继续。
+            print(f"凭据读取失败：{exc}；将按启动环境继续。", file=sys.stderr)
+        # ASR 预热失败只影响麦克风，应用会自动降级。
+        os.environ.setdefault("VOICE_ASR_BACKEND", "funasr")
 
     # 先选端口再加载模型：端口被占用时可以立即退出，不用白等 ASR 预热。
     env_port = os.environ.get("PSYCHE_PORT", "").strip()
@@ -198,19 +198,26 @@ def main() -> None:
         sys.path.insert(0, str(ROOT))
     try:
         from app import create_app
+        from app.media import Media
     except ModuleNotFoundError as exc:
         print(f"启动失败：缺少依赖 {exc.name}。", file=sys.stderr)
         print(f"请在项目根目录运行：{sys.executable} -m pip install -r requirements-live.txt", file=sys.stderr)
         raise SystemExit(1) from exc
 
-    print("正在加载应用与语音模型，首次启动可能需要十几秒……", flush=True)
-    application = create_app()
+    if args.no_creds:
+        print("正在启动文字联调……", flush=True)
+        application = create_app({"DIALOGUE_PROVIDER": False, "MEDIA": Media()})
+    else:
+        print("正在加载应用与语音模型，首次启动可能需要十几秒……", flush=True)
+        application = create_app()
     url = f"http://{args.host}:{port}/web/avatar-preview/index.html?live=1"
     print(f"数字人页：{url}")
-    if enabled and creds is not None:
+    if args.no_creds:
+        print("文字联调：使用内置回复，ASR 与 TTS 已关闭。")
+    elif enabled and creds is not None:
         print(f"对话与 TTS：已读取凭据 {creds.name}（不打印 Key）")
     else:
-        print("对话与 TTS：未提供凭据（使用内置短句；页面其他功能正常）")
+        print("未加载凭据 CSV。模型和语音能力以应用配置为准。")
     print("关闭这个终端窗口或按 Ctrl+C 停止服务。", flush=True)
 
     if args.open_browser:

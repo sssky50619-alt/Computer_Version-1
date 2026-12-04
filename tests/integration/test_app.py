@@ -279,9 +279,9 @@ def test_memory_http_lifecycle_and_isolation(app):
 
 def test_voice_interrupt_and_text_fallback(app, origin, media):
     media.open_asr = partial(
-        open_stream, backend=FixtureBackend([Utterance(("我想说",), "我想说一件事。")],
+        open_stream, backend=FixtureBackend([Utterance(("我想说", "我想说一件事"), "我想说一件事。")],
                                            partial_every_blocks=1),
-        vad_threshold=0, min_speech_ms=20, pre_roll_ms=20, max_segment_ms=40,
+        vad_threshold=0, min_speech_ms=20, pre_roll_ms=20, max_segment_ms=60,
     )
     called = []
 
@@ -320,16 +320,86 @@ def test_voice_interrupt_and_text_fallback(app, origin, media):
         assert receive(ws, sid, "session.error")["code"] == "AUDIO_GAP"
         partial_text = receive(ws, sid, "transcript")
         assert not partial_text["is_final"]
-        assert receive(ws, sid, "turn.cancel")["turn_id"] == greeting["turn_id"]
-        assert receive(ws, sid, "turn.state")["state"] == "interrupted"
         send(ws, sid, "input.audio", seq=4, t_ms=80, sample_rate=16000,
              codec="pcm_s16le", data=silence)
+        settled_partial = receive(ws, sid, "transcript")
+        assert not settled_partial["is_final"]
+        assert settled_partial["text"] == "我想说一件事"
+        assert receive(ws, sid, "turn.cancel")["turn_id"] == greeting["turn_id"]
+        assert receive(ws, sid, "turn.state")["state"] == "interrupted"
         send(ws, sid, "input.audio", seq=5, t_ms=100, sample_rate=16000,
              codec="pcm_s16le", data=silence)
         final = receive(ws, sid, "transcript")
         assert final["is_final"] and final["input_id"] == partial_text["input_id"]
         assert receive(ws, sid, "turn.state")["reason"] == "voice_input"
     assert called[0] == ("你好。", "neutral", 1.0)
+
+
+def test_short_voice_transcript_matching_playback_substring_is_preserved(app, origin, media, monkeypatch):
+    monkeypatch.setattr(service, "opening", lambda ctx: {
+        "intent": "listen", "sentences": ["我没有要替你下结论。"],
+        "voice_style": "gentle", "memory_draft": None,
+    })
+    media.open_asr = partial(
+        open_stream, backend=FixtureBackend([Utterance(("我没有",), "我没有。")], partial_every_blocks=1),
+        vad_threshold=0, min_speech_ms=20, pre_roll_ms=20, max_segment_ms=40,
+    )
+    client = app.test_client()
+    client.get("/")
+    sid = bootstrap(client)
+    with connect(client, origin) as ws:
+        ready(ws, sid)
+        receive(ws, sid, "turn.state")
+        opening = receive(ws, sid, "reply.text")
+        send(ws, sid, "reply.playback", turn_id=opening["turn_id"],
+             sentence_id=opening["sentence_id"], state="started", t_ms=10)
+        assert receive(ws, sid, "turn.state")["state"] == "speaking"
+        silence = b64encode(bytes(640)).decode("ascii")
+        send(ws, sid, "input.audio", seq=0, t_ms=20, sample_rate=16000,
+             codec="pcm_s16le", data=silence)
+        first = receive(ws, sid, "transcript")
+        assert not first["is_final"] and first["text"] == "我没有"
+        assert ws.receive(timeout=0.15) is None
+        send(ws, sid, "input.audio", seq=1, t_ms=40, sample_rate=16000,
+             codec="pcm_s16le", data=silence)
+        receive(ws, sid, "turn.cancel")
+        receive(ws, sid, "turn.state")
+        accepted = receive(ws, sid, "transcript")
+        assert accepted["text"] == "我没有。" and accepted["is_final"]
+        assert accepted["input_id"] == first["input_id"]
+        assert receive(ws, sid, "turn.state")["reason"] == "voice_input"
+
+
+def test_delivery_gate_precedes_memory_caption_and_tts(app, origin, media, monkeypatch):
+    blocked_reply = {
+        "intent": "listen", "sentences": ["你可以去死。"], "voice_style": "gentle",
+        "memory_draft": {"kind": "follow_up", "text": "下次继续聊这一点"},
+    }
+    monkeypatch.setattr(service, "respond", lambda *_args: blocked_reply)
+    spoken = []
+
+    def synthesize(text, style, cancelled, **kwargs):
+        spoken.append(text)
+        yield b"\x01\x00", 24000
+
+    media.synthesize = synthesize
+    client = app.test_client()
+    client.get("/")
+    sid = bootstrap(client)
+    with connect(client, origin) as ws:
+        ready(ws, sid)
+        receive(ws, sid, "turn.state")
+        shown(ws, sid, receive(ws, sid, "reply.text"))
+        shown(ws, sid, receive(ws, sid, "reply.text"))
+        receive(ws, sid, "turn.state")
+        send(ws, sid, "session.ready", audio_output=True)
+        send(ws, sid, "input.text", input_id="unsafe-result", text="刚才那件事我想再讲讲。")
+        receive(ws, sid, "transcript")
+        receive(ws, sid, "turn.state")
+        approved = receive(ws, sid, "reply.text")
+        assert approved["text"] == "我在听。"
+        assert receive(ws, sid, "reply.audio")["sentence_id"] == approved["sentence_id"]
+    assert spoken == ["我在听。"]
 
 
 def test_voice_selection(app, origin, media):

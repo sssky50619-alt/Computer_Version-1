@@ -41,6 +41,21 @@ HTTP JSON 使用 UTF-8。记忆接口共享浏览器会话 Cookie，每次按当
 
 记忆修改与草稿状态变更走 SQLite 事务。保存口头请求以服务端标识的来源回合与动作去重，确认草稿以草稿 ID 去重。PATCH 遇到超时先 GET 核对实际文本与 revision；DELETE 遇到超时可重试，随后 404 表示该用户已不可访问。来自他人的资源与不存在的资源统一返回 404。HTTP 失败示例为 `{"error":{"code":"REVISION_CONFLICT","message":"记忆已更新，请刷新后重试。","retryable":false}}`。400 表示字段/格式错误，401 表示缺少会话凭据，403 表示请求来源不允许，404 表示资源不可用，409 表示状态或版本冲突，503 表示组件暂不可用。服务异常向界面给出简短原因和可执行的恢复方式。
 
+### 会话存档与决策证据
+
+以下 v1 HTTP 入口使用已绑定的同站点 Cookie。修改请求须通过同源检查。当前会话 ID 取 bootstrap 返回值，结束与删除按登录身份隔离。
+
+| 方法与路径 | 请求与成功结果 |
+| --- | --- |
+| `GET /api/conversation-archive` | 200，`{enabled,items}`。`enabled` 默认 `false`；`items` 含 `session_id`、`started_at`、`touched_at`、`closed_at`，未结束时 `closed_at` 为 null。 |
+| `POST /api/conversation-archive` | JSON `{"enabled":true}` 或 `{"enabled":false}`。返回同一结构，关闭会清除已授权的会话档案。已经清除的当前会话在重新开启授权后，应先结束并开始新会话。 |
+| `GET /api/conversation-archive/{session_id}` | 200，`{session_id,started_at,closed_at,turns,summary}`。回合含原文与已送达句子；摘要条目含 `first_turn`、`last_turn` 和各字段的来源回合。 |
+| `DELETE /api/conversation-archive/{session_id}` | 204，空响应。不存在或其他身份的记录统一为 404。 |
+| `POST /api/conversation-archive/{session_id}/end` | 无请求体。204 时停止当前回合并收尾，保存取决于用户授权。同页断线重连继续按 `X-Page-ID` 恢复，主动结束才走该入口。 |
+| `GET /api/conversation-decisions/{session_id}` | 200，`{items}`。用 `turn_id` 与页面回复对齐；未找到活跃会话或属于其他身份时为 404。 |
+
+决策条目含 `turn_id`、`rule`、`outcome`、`model`、`elapsed_ms`、`strategy`、`sentences` 和 `basis`。`sentences[].index` 从 0 开始，`available_evidence` 存可用证据引用 `{type,id}`。它用于解释本轮的候选来源，展示端仍需逐句核对实际语义。决策记录放在活跃会话内存中，已结束会话的文字和摘要从独立存档入口读取。服务端 `conversation.service.archive_operation` 只供绑定身份后的内部调用。
+
 ## 3. 双向事件
 
 每帧是一条独立的 UTF-8 JSON 对象。公共字段为 `v:1`、`type` 和 `session_id`。其余业务字段与它们同层，字段区分大小写。v1 中允许增加可选字段，接收方忽略不认识的可选字段；不支持的事件类型、版本和缺少的必填字段按错误处理。身份、权限和规则始终由服务器控制。本文用“网页”“服务”分别指浏览器与 Flask。
@@ -50,8 +65,11 @@ HTTP JSON 使用 UTF-8。记忆接口共享浏览器会话 Cookie，每次按当
 | `session.ready` | 网页 → 服务 | `audio_output` 布尔。连接首包、播放能力或音色改变时上报。可选 `voice` 为音色 id，取值来自 bootstrap 的 `voices`；未知 id 回 `session.error/INVALID_EVENT`，原音色不变 |
 | `input.text` | 网页 → 服务 | `input_id,text` 字符串。一次提交使用一个 ID，去除首尾空白后应非空 |
 | `input.audio` | 网页 → 服务 | `seq,t_ms,sample_rate,codec,data`。采集持续到用户关闭，播放时也继续收音 |
+| `input.audio.stop` | 网页 → 服务 | 无附加字段。关闭麦克风时舍弃待处理的音频和未提交的转写。重新打开后继续递增音频序号 |
 | `vision.event` | 网页 → 服务 | `seq,t_ms,event,confidence,quality`。`event` 为 `mouth_motion/head_turn/model_result/unavailable` 之一；`quality` 为 `good/low/unavailable`，`confidence` 是 0–1 有限数值。分类字段见下文 |
 | `transcript` | 服务 → 网页 | `input_id,text,is_final`。同 ID 的临时转写覆盖显示，final 至多触发一次回应。重复发送已接纳的相同文本输入可用同 ID 的最终转写作接收回执 |
+| `transcript.cancel` | 服务 → 网页 | `input_id`。撤回同一输入编号的临时转写，保留正式转写及其他输入 |
+| `safety.notice` | 服务 → 网页 | `input_id,active,text` 和可选 `phase`。省略 `phase` 时按 `early` 处理。`early` 和 `final` 按各自输入编号更新或撤回。同页自动重连仅恢复仍有效的正式求助指引。提示不触发对话回合、播报或记忆 |
 | `turn.state` | 服务 → 网页 | `turn_id,state,reason`。七态为 `ready/listening/waiting/preparing/speaking/interrupted/closing`。首次发布由用户输入产生的回合带 `input_id`；欢迎回合无此字段。可选 `expression` 见下文 |
 | `reply.text` | 服务 → 网页 | `turn_id,sentence_id,text,voice_style`。发出的是审核通过的完整短句，`voice_style` 为 `neutral/gentle/practice/check_in`。语音模式先缓存，文字模式立即展示 |
 | `reply.audio` | 服务 → 网页 | `turn_id,sentence_id,seq,sample_rate,codec,data,is_last`。按句编号和序号入队，末块的 `is_last=true` |

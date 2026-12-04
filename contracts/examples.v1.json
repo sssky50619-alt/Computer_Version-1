@@ -687,5 +687,388 @@
         }
       }
     ]
+  },
+  {
+    "id": "mic-stop-transcript",
+    "title": "关闭麦克风撤回匹配的临时转写，重开沿用递增的音频序号",
+    "frames": [
+      {
+        "from": "client",
+        "expect": "handle",
+        "message": {
+          "v": 1,
+          "type": "session.ready",
+          "session_id": "S5",
+          "audio_output": false
+        }
+      },
+      {
+        "from": "client",
+        "expect": "handle",
+        "message": {
+          "v": 1,
+          "type": "input.audio",
+          "session_id": "S5",
+          "seq": 0,
+          "t_ms": 20,
+          "sample_rate": 16000,
+          "codec": "pcm_s16le",
+          "data": "AAA="
+        }
+      },
+      {
+        "from": "server",
+        "expect": "handle",
+        "message": {
+          "v": 1,
+          "type": "transcript",
+          "session_id": "S5",
+          "input_id": "I1",
+          "text": "这段话还没说完",
+          "is_final": false
+        }
+      },
+      {
+        "from": "server",
+        "expect": "handle",
+        "contract_expect": "ignore_unknown_input",
+        "message": {
+          "v": 1,
+          "type": "transcript.cancel",
+          "session_id": "S5",
+          "input_id": "UNKNOWN"
+        }
+      },
+      {
+        "from": "client",
+        "expect": "handle",
+        "contract_expect": "stop_audio",
+        "message": {
+          "v": 1,
+          "type": "input.audio.stop",
+          "session_id": "S5"
+        }
+      },
+      {
+        "from": "server",
+        "expect": "handle",
+        "contract_expect": "cancel_stopped_partial",
+        "message": {
+          "v": 1,
+          "type": "transcript.cancel",
+          "session_id": "S5",
+          "input_id": "I1"
+        }
+      },
+      {
+        "from": "client",
+        "expect": "handle",
+        "contract_expect": "drop_stale_audio",
+        "message": {
+          "v": 1,
+          "type": "input.audio",
+          "session_id": "S5",
+          "seq": 0,
+          "t_ms": 40,
+          "sample_rate": 16000,
+          "codec": "pcm_s16le",
+          "data": "AAA="
+        }
+      },
+      {
+        "from": "client",
+        "expect": "handle",
+        "message": {
+          "v": 1,
+          "type": "input.audio",
+          "session_id": "S5",
+          "seq": 1,
+          "t_ms": 60,
+          "sample_rate": 16000,
+          "codec": "pcm_s16le",
+          "data": "AAA="
+        }
+      },
+      {
+        "from": "server",
+        "expect": "handle",
+        "message": {
+          "v": 1,
+          "type": "transcript",
+          "session_id": "S5",
+          "input_id": "I2",
+          "text": "这是重开后的正式输入。",
+          "is_final": true
+        }
+      },
+      {
+        "from": "server",
+        "expect": "handle",
+        "contract_expect": "ignore_unknown_input",
+        "message": {
+          "v": 1,
+          "type": "transcript.cancel",
+          "session_id": "S5",
+          "input_id": "I2"
+        }
+      }
+    ]
+  },
+  {
+    "id": "safety-notice-lifecycle",
+    "title": "已核准场景的临时提示、正式提示、同会话恢复与撤回，忽略未知输入的撤回",
+    "frames": [
+      {
+        "from": "client",
+        "expect": "handle",
+        "message": {
+          "v": 1,
+          "type": "session.ready",
+          "session_id": "S6",
+          "audio_output": false
+        }
+      },
+      {
+        "from": "client",
+        "expect": "handle",
+        "message": {
+          "v": 1,
+          "type": "input.audio",
+          "session_id": "S6",
+          "seq": 0,
+          "t_ms": 20,
+          "sample_rate": 16000,
+          "codec": "pcm_s16le",
+          "data": "AAA="
+        }
+      },
+      {
+        "from": "server",
+        "expect": "handle",
+        "message": {
+          "v": 1,
+          "type": "transcript",
+          "session_id": "S6",
+          "input_id": "I1",
+          "text": "我现在想伤害自己。",
+          "is_final": false
+        }
+      },
+      {
+        "from": "server",
+        "expect": "handle",
+        "contract_expect": "show_early",
+        "message": {
+          "v": 1,
+          "type": "safety.notice",
+          "session_id": "S6",
+          "input_id": "I1",
+          "active": true,
+          "text": "如果眼下有人可能受伤，请联系当地紧急服务。"
+        }
+      },
+      {
+        "from": "server",
+        "expect": "handle",
+        "contract_expect": "ignore_unknown_input",
+        "message": {
+          "v": 1,
+          "type": "safety.notice",
+          "session_id": "S6",
+          "input_id": "UNKNOWN",
+          "active": false,
+          "text": "如果眼下有人可能受伤，请联系当地紧急服务。"
+        }
+      },
+      {
+        "from": "server",
+        "expect": "handle",
+        "message": {
+          "v": 1,
+          "type": "transcript",
+          "session_id": "S6",
+          "input_id": "I1",
+          "text": "我现在想伤害自己。",
+          "is_final": true
+        }
+      },
+      {
+        "from": "server",
+        "expect": "handle",
+        "message": {
+          "v": 1,
+          "type": "turn.state",
+          "session_id": "S6",
+          "turn_id": "R1",
+          "input_id": "I1",
+          "state": "preparing",
+          "reason": "final_input"
+        }
+      },
+      {
+        "from": "server",
+        "expect": "handle",
+        "contract_expect": "show_final",
+        "message": {
+          "v": 1,
+          "type": "safety.notice",
+          "session_id": "S6",
+          "input_id": "I1",
+          "active": true,
+          "text": "请联系当地紧急服务，也可以请身边可信任的人陪着你。",
+          "phase": "final"
+        }
+      },
+      {
+        "from": "server",
+        "expect": "handle",
+        "contract_expect": "clear_early",
+        "message": {
+          "v": 1,
+          "type": "safety.notice",
+          "session_id": "S6",
+          "input_id": "I1",
+          "active": false,
+          "text": "如果眼下有人可能受伤，请联系当地紧急服务。",
+          "phase": "early"
+        }
+      },
+      {
+        "from": "client",
+        "expect": "handle",
+        "message": {
+          "v": 1,
+          "type": "session.ready",
+          "session_id": "S6",
+          "audio_output": false
+        }
+      },
+      {
+        "from": "server",
+        "expect": "handle",
+        "message": {
+          "v": 1,
+          "type": "turn.state",
+          "session_id": "S6",
+          "turn_id": "R1",
+          "state": "ready",
+          "reason": "reconnected"
+        }
+      },
+      {
+        "from": "server",
+        "expect": "handle",
+        "contract_expect": "restore_final",
+        "message": {
+          "v": 1,
+          "type": "safety.notice",
+          "session_id": "S6",
+          "input_id": "I1",
+          "active": true,
+          "text": "请联系当地紧急服务，也可以请身边可信任的人陪着你。",
+          "phase": "final"
+        }
+      },
+      {
+        "from": "server",
+        "expect": "handle",
+        "contract_expect": "ignore_unknown_input",
+        "message": {
+          "v": 1,
+          "type": "safety.notice",
+          "session_id": "S6",
+          "input_id": "I1",
+          "active": false,
+          "text": "如果眼下有人可能受伤，请联系当地紧急服务。",
+          "phase": "early"
+        }
+      },
+      {
+        "from": "server",
+        "expect": "handle",
+        "contract_expect": "ignore_unknown_input",
+        "message": {
+          "v": 1,
+          "type": "safety.notice",
+          "session_id": "S6",
+          "input_id": "UNKNOWN",
+          "active": false,
+          "text": "请联系当地紧急服务，也可以请身边可信任的人陪着你。",
+          "phase": "final"
+        }
+      },
+      {
+        "from": "client",
+        "expect": "handle",
+        "message": {
+          "v": 1,
+          "type": "input.text",
+          "session_id": "S6",
+          "input_id": "I2",
+          "text": "我刚才说错了，我现在没有伤害自己的想法。"
+        }
+      },
+      {
+        "from": "server",
+        "expect": "handle",
+        "message": {
+          "v": 1,
+          "type": "transcript",
+          "session_id": "S6",
+          "input_id": "I2",
+          "text": "我刚才说错了，我现在没有伤害自己的想法。",
+          "is_final": true
+        }
+      },
+      {
+        "from": "server",
+        "expect": "handle",
+        "message": {
+          "v": 1,
+          "type": "turn.state",
+          "session_id": "S6",
+          "turn_id": "R2",
+          "input_id": "I2",
+          "state": "preparing",
+          "reason": "final_input"
+        }
+      },
+      {
+        "from": "server",
+        "expect": "handle",
+        "contract_expect": "clear_final",
+        "message": {
+          "v": 1,
+          "type": "safety.notice",
+          "session_id": "S6",
+          "input_id": "I1",
+          "active": false,
+          "text": "请联系当地紧急服务，也可以请身边可信任的人陪着你。",
+          "phase": "final"
+        }
+      },
+      {
+        "from": "client",
+        "expect": "handle",
+        "message": {
+          "v": 1,
+          "type": "session.ready",
+          "session_id": "S6",
+          "audio_output": false
+        }
+      },
+      {
+        "from": "server",
+        "expect": "handle",
+        "message": {
+          "v": 1,
+          "type": "turn.state",
+          "session_id": "S6",
+          "turn_id": "R2",
+          "state": "ready",
+          "reason": "reconnected"
+        }
+      }
+    ]
   }
 ]

@@ -78,6 +78,9 @@
       "type": "string",
       "minLength": 1
     },
+    "safety_phase": {
+      "enum": ["early", "final"]
+    },
     "turn_state": {
       "enum": [
         "ready",
@@ -153,6 +156,10 @@
         "data": "base64"
       }
     },
+    "input.audio.stop": {
+      "from": ["client"],
+      "required": {}
+    },
     "input.text": {
       "from": [
         "client"
@@ -187,6 +194,21 @@
         "input_id": "string",
         "text": "string",
         "is_final": "bool"
+      }
+    },
+    "transcript.cancel": {
+      "from": ["server"],
+      "required": {"input_id": "string"}
+    },
+    "safety.notice": {
+      "from": ["server"],
+      "required": {
+        "input_id": "string",
+        "active": "bool",
+        "text": "string"
+      },
+      "optional": {
+        "phase": "safety_phase"
       }
     },
     "turn.state": {

@@ -6,6 +6,7 @@ import binascii
 import json
 import math
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 
 CONTRACTS = Path(__file__).resolve().parents[1] / "contracts"
@@ -68,6 +69,9 @@ def validate_message(source, message, catalog):
     check_fields(message, event["required"], event.get("optional", {}), catalog["types"])
     if message["type"] == "input.text" and not message["text"].strip():
         raise ValueError("input.text must contain non-whitespace text")
+    if message["type"] == "safety.notice":
+        if not message["input_id"].strip() or (message["active"] and not message["text"].strip()):
+            raise ValueError("safety.notice requires an input ID and non-blank active text")
     if message["type"] == "vision.event":
         if message["event"] == "unavailable" and (
             message["quality"] != "unavailable" or message["confidence"] != 0
@@ -79,24 +83,75 @@ def validate_message(source, message, catalog):
             raise ValueError("classification_status belongs to model_result")
 
 
-def expected_handling(message, cancelled):
+@dataclass
+class ReplaySession:
+    cancelled: set[str] = field(default_factory=set)
+    last_audio_seq: int = -1
+    provisional_input: str | None = None
+    stopped_provisional: str | None = None
+    notices: dict[str, tuple[str, str]] = field(default_factory=dict)
+    final_to_restore: tuple[str, str] | None = None
+
+
+def expected_handling(source, message, session):
     kind = message["type"]
-    turn = (message["session_id"], message.get("turn_id"))
+    turn = message.get("turn_id")
+    input_id = message.get("input_id")
+    phase = message.get("phase", "early")
+    if source == "server" and session.final_to_restore is not None:
+        if (kind != "safety.notice" or phase != "final" or not message["active"]
+                or (input_id, message["text"]) != session.final_to_restore):
+            raise ValueError("reconnect must restore the retained final safety notice")
+        session.notices["final"] = session.final_to_restore
+        session.final_to_restore = None
+        return "restore_final"
+    if kind == "input.audio":
+        if message["seq"] <= session.last_audio_seq:
+            return "drop_stale_audio"
+        session.last_audio_seq = message["seq"]
+    if kind == "input.audio.stop":
+        session.stopped_provisional = session.provisional_input
+        return "stop_audio"
+    if kind == "transcript":
+        session.provisional_input = None if message["is_final"] else input_id
+    if kind == "transcript.cancel":
+        if input_id != session.provisional_input:
+            return "ignore_unknown_input"
+        session.provisional_input = None
+        if input_id == session.stopped_provisional:
+            session.stopped_provisional = None
+            return "cancel_stopped_partial"
+        return "cancel_partial"
+    if kind == "safety.notice":
+        if message["active"]:
+            if phase == "early" and input_id != session.provisional_input:
+                raise ValueError("early safety notice requires the current provisional transcript")
+            session.notices[phase] = (input_id, message["text"])
+            return f"show_{phase}"
+        if input_id != session.notices.get(phase, (None, None))[0]:
+            return "ignore_unknown_input"
+        del session.notices[phase]
+        return f"clear_{phase}"
+    if kind == "turn.state" and message["state"] == "ready" and message["reason"] == "reconnected":
+        session.provisional_input = None
+        session.stopped_provisional = None
+        session.final_to_restore = session.notices.get("final")
+        session.notices.clear()
     if kind == "turn.cancel":
-        if turn in cancelled:
+        if turn in session.cancelled:
             return "already_cancelled"
-        cancelled.add(turn)
-    if turn in cancelled and kind in {"reply.text", "reply.audio", "scene.set"}:
+        session.cancelled.add(turn)
+    if turn in session.cancelled and kind in {"reply.text", "reply.audio", "scene.set"}:
         return "drop_cancelled"
-    if turn in cancelled and kind == "turn.state" and message["state"] != "interrupted":
+    if turn in session.cancelled and kind == "turn.state" and message["state"] != "interrupted":
         return "drop_cancelled"
-    if turn in cancelled and kind == "reply.playback" and message["state"] != "cancelled":
+    if turn in session.cancelled and kind == "reply.playback" and message["state"] != "cancelled":
         return "drop_cancelled"
     return "handle"
 
 
 def replay(case, catalog, emit):
-    cancelled = set()
+    sessions = {}
     frames = case["frames"]
     if not frames:
         raise ValueError(f"{case['id']}: empty example")
@@ -104,13 +159,20 @@ def replay(case, catalog, emit):
         try:
             message = frame["message"]
             validate_message(frame["from"], message, catalog)
-            result = expected_handling(message, cancelled)
-            if result != frame["expect"]:
-                raise ValueError(f"expected {frame['expect']}, got {result}")
+            session_id = message["session_id"]
+            if session_id not in sessions:
+                sessions[session_id] = ReplaySession()
+            result = expected_handling(frame["from"], message, sessions[session_id])
+            # The avatar preview reports only its visual reducer result.
+            expected = frame.get("contract_expect", frame["expect"])
+            if result != expected:
+                raise ValueError(f"expected {expected}, got {result}")
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"{case['id']} frame {number}: {exc}") from exc
         if emit == frame["from"]:
             print(json.dumps(message, ensure_ascii=False))
+    if any(session.final_to_restore is not None for session in sessions.values()):
+        raise ValueError(f"{case['id']}: final safety notice missing after reconnect")
 
 
 def main():

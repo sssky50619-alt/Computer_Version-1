@@ -50,7 +50,7 @@ def create_app(config=None):
             raise RuntimeError("会话签名密钥文件为空。")
 
     provider = app.config.get("DIALOGUE_PROVIDER")
-    if provider is None and os.environ.get("CONVERSATION_ENDPOINT") and os.environ.get("CONVERSATION_MODEL"):
+    if provider is None:
         provider = ChatProvider.from_environment()
     app.logger.info("对话提供方：%s", "已配置" if provider else "未配置（使用内置短句）")
     store = MemoryStore(app.config["MEMORY_DB"] or instance / "conversation.sqlite")
@@ -200,6 +200,37 @@ def create_app(config=None):
     @app.delete("/api/memory-drafts/<draft_id>")
     def discard_draft(draft_id):
         return memory_command("discard_draft", "draft_id", draft_id)
+
+    @app.route("/api/conversation-archive", methods=["GET", "POST"])
+    def conversation_archive():
+        user_id = current_user()
+        if request.method == "POST":
+            service.archive_operation("set_archive_consent", user_id, memory_body().get("enabled"))
+        return {"enabled": service.archive_operation("archive_consent", user_id),
+                "items": service.archive_operation("list_archives", user_id)}
+
+    @app.route("/api/conversation-archive/<session_id>", methods=["GET", "DELETE"])
+    def archived_session(session_id):
+        user_id = current_user()
+        if request.method == "DELETE":
+            service.archive_operation("delete_archive", user_id, session_id)
+            return "", 204
+        return service.archive_operation("export_archive", user_id, session_id)
+
+    @app.post("/api/conversation-archive/<session_id>/end")
+    def end_conversation(session_id):
+        user_id = current_user()
+        if not registry.end(user_id, session_id):
+            if not service.archive_operation("close_archive_session", user_id, session_id):
+                raise DomainError(404, "NOT_FOUND", "会话不存在。")
+        return "", 204
+
+    @app.get("/api/conversation-decisions/<session_id>")
+    def conversation_decisions(session_id):
+        records = registry.decisions(current_user(), session_id)
+        if records is None:
+            return "", 404
+        return {"items": records}
 
     @Sock(app).route("/ws/session")
     def websocket(ws):
