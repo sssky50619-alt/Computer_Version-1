@@ -66,23 +66,24 @@ export function bindDevices(bootstrap, session, { startCapture, startVision, onV
 
   document.querySelector("#microphone-option").hidden = !canCapture;
   document.querySelector("#camera-option").hidden = !canObserve;
+  microphone.disabled = !canCapture;
+  camera.disabled = !canObserve;
   microphone.checked = camera.checked = false;
   updateStatus();
   microphone.addEventListener("change", async () => {
     const request = ++microphoneRequest;
+    if (!microphone.checked) session.emit("input.audio.stop", {});
     stopCapture?.();
     stopCapture = undefined;
     reason = undefined;
     if (microphone.checked) {
       try {
+        // Send microphone frames and let the server confirm an interruption
+        // from the transcript. A brief sound can be echo or hesitation.
         const stop = await startCapture({
           onAudio: (frame) => {
             if (request === microphoneRequest) session.emit("input.audio", { ...frame, seq: audioSeq++ });
           },
-          onInterrupt: (turn) => {
-            if (request === microphoneRequest) session.interrupt("barge_in", turn);
-          },
-          getActiveTurn: session.getActiveTurn,
         });
         if (request !== microphoneRequest) return stop();
         stopCapture = stop;
@@ -143,18 +144,29 @@ export function bindDevices(bootstrap, session, { startCapture, startVision, onV
     }
     updateStatus();
   }, { signal: listeners.signal });
+  function suspend() {
+    microphoneRequest += 1;
+    cameraRequest += 1;
+    if (microphone.checked) session.emit("input.audio.stop", {});
+    stopCapture?.();
+    stopCapture = undefined;
+    stopCamera();
+    if (camera.checked) cameraUnavailable(true);
+    microphone.checked = camera.checked = false;
+    announce("off");
+    updateStatus();
+  }
+
   return {
     ready() {
       if (!camera.checked) cameraUnavailable();
     },
+    suspend,
     dispose() {
-      microphoneRequest += 1;
-      cameraRequest += 1;
       listeners.abort();
-      stopCapture?.();
-      stopCamera();
-      if (camera.checked) cameraUnavailable(true);
-      announce("off");
+      suspend();
+      microphone.disabled = camera.disabled = true;
+      status.textContent = "设备采集已停止。";
     },
   };
 }

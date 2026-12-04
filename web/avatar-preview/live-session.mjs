@@ -31,6 +31,7 @@ export function mount(bootstrap, send, {
   let smoothedLevel = 0;
   let levelAt = 0;
   let transcript = "";
+  let provisionalInputId = null;
   let sceneBase = bootstrap.scene_id;
   let sceneTurn;
   let sceneLocked = false;
@@ -233,6 +234,13 @@ export function mount(bootstrap, send, {
         break;
       case "transcript":
         transcript = event.text;
+        provisionalInputId = event.is_final ? null : event.input_id;
+        break;
+      case "transcript.cancel":
+        if (provisionalInputId && event.input_id === provisionalInputId) {
+          provisionalInputId = null;
+          transcript = "";
+        }
         break;
       case "scene.set":
         sceneTurn = turn;
@@ -252,6 +260,10 @@ export function mount(bootstrap, send, {
 
   function disconnect() {
     connected = false;
+    if (provisionalInputId) transcript = "";
+    provisionalInputId = null;
+    view.safetyNotice = null;
+    view.supportNotice = null;
     for (const turn of new Set([view.turn, ...Array.from(queue.values(), (entry) => entry.turn)])) {
       cancelTurn(turn, "connection_closed", false);
     }

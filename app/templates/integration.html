@@ -8,6 +8,8 @@
     body { background: #f5f2eb; color: #222d27; font: 1rem/1.6 system-ui, sans-serif; }
     main { margin: 3rem auto; max-width: 42rem; padding: 0 1rem; }
     #messages { background: #fffdf8; border: 1px solid #b9c1b7; padding: 1rem 2rem; min-height: 8rem; }
+    .safety-guidance { margin: 0; }
+    .safety-guidance:not(:empty) { margin: .6rem 0; padding: .6rem .8rem; border-inline-start: .25rem solid #98600b; background: #fff3d8; color: #48320b; overflow-wrap: anywhere; }
     form { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
     input { flex: 1 1 14rem; }
     input, button { font: inherit; padding: .35rem .65rem; }
@@ -18,6 +20,8 @@
   <main>
     <h1>普绪喀的回信 · 联调</h1>
     <p id="status" role="status">正在连接</p>
+    <div id="safety-support" class="safety-guidance" role="region" aria-label="求助指引" hidden></div>
+    <p id="safety-notice" class="safety-guidance" role="status" aria-live="polite" aria-atomic="true"></p>
     <ol id="messages" role="log" aria-label="对话"></ol>
     <form id="chat">
       <label for="text">你的消息</label>
@@ -27,7 +31,13 @@
       <button id="reconnect" type="button" hidden>重新连接</button>
       <button id="microphone" type="button" hidden>开启麦克风</button>
       <button id="voice" type="button" hidden>开启语音</button>
+      <button id="end-conversation" type="button" disabled>结束会话</button>
     </form>
+    <section aria-label="跨会话摘要">
+      <label><input id="archive-enabled" type="checkbox" aria-describedby="archive-help" disabled> 允许保存会话记录与摘要</label>
+      <p id="archive-help">开启后，会保存之后提交的聊天文字和已送达的回复，摘要供下次续聊使用。关闭会清除已保存的会话记录与摘要。在同一会话关闭后重新开启时，请开始一段新会话再继续保存。</p>
+      <p id="archive-status" role="status"></p>
+    </section>
     <section id="memory-manager" aria-labelledby="memory-title" hidden>
       <h2 id="memory-title">已保存的记忆</h2>
       <p id="memory-status" role="status"></p>

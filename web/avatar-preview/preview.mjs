@@ -254,7 +254,8 @@ function render() {
   stageStatus.textContent = [
     labels.state[pose.state], labels.expression[pose.expression], labels.scene[pose.scene],
   ].join(" · ");
-  caption.textContent = displayed.caption || "等待字幕";
+  const captionText = displayed.caption || "等待字幕";
+  if (caption.textContent !== captionText) caption.textContent = captionText;
   notice.hidden = !displayed.notice;
   notice.textContent = displayed.notice;
   drawAvatar(pose);
@@ -297,6 +298,7 @@ function setupLivePanel(bootstrap) {
     },
     interrupt: () => liveSession?.interrupt(),
     reconnect: () => connection?.open(),
+    endConversation,
     setVoice: (value) => liveSession?.setVoice(value),
     setVoiceId: (value) => liveSession?.setVoiceId(value),
     setSceneLock: (value) => liveSession?.setSceneLock(value),
@@ -372,18 +374,48 @@ export function applyEvent(event) {
   liveSession?.applyEvent(event);
 }
 
-export function dispose() {
+function stopLiveDevices() {
   disposed = true;
   clearTimeout(blinkTimer);
   clearTimeout(blinkInner);
   blink = false;
-  connection?.dispose();
-  connection = undefined;
   devices?.dispose();
-  liveSession?.dispose();
+  devices = undefined;
   const ambient = document.querySelector("#ambient");
   ambient.checked = false;
   ambient.dispatchEvent(new Event("change"));
+}
+
+export function dispose({ end = false } = {}) {
+  stopLiveDevices();
+  if (connection) {
+    if (end) connection.end({ background: true }).catch(() => {});
+    connection.dispose();
+  } else {
+    liveSession?.dispose();
+  }
+  connection = undefined;
+}
+
+async function endConversation() {
+  if (!connection?.canEnd()) return;
+  livePanel.connection("ending", "正在结束会话");
+  stopLiveDevices();
+  try {
+    await connection.end();
+    livePanel.connection("ended", "会话已结束");
+  } catch {
+    livePanel.connection("end-retry", "连接已关闭。会话结束尚未确认，请重试。", true);
+  }
+}
+
+function hideLivePage(event) {
+  if (event.persisted) {
+    devices?.suspend();
+    connection?.suspend();
+    return;
+  }
+  dispose({ end: true });
 }
 
 function pause() {
@@ -533,13 +565,16 @@ async function initialize() {
           },
         });
       },
-      onStatus: (state, message) => livePanel.connection(state, message),
+      onStatus: (state, message) => livePanel.connection(state, message, connection.canEnd()),
       onSend: (event) => livePanel.event("发", event),
       onUnconfirmed: (texts) => livePanel.recoverDraft(texts),
     });
     connection.open();
     if (!matchMedia("(prefers-reduced-motion: reduce)").matches) scheduleBlink();
-    window.addEventListener("pagehide", dispose, { once: true });
+    window.addEventListener("pagehide", hideLivePage);
+    window.addEventListener("pageshow", (event) => {
+      if (event.persisted) connection?.resume();
+    });
   }
 }
 

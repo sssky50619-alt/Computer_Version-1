@@ -36,6 +36,9 @@ export function createConnection({ catalog, mount, onStatus, onSend, onUnconfirm
   let retryCount = 0;
   let request;
   let disposed = false;
+  let suspended = false;
+  let endRequest;
+  let ended = false;
 
   function send(event) {
     if (socket?.readyState !== WebSocket.OPEN) return false;
@@ -46,7 +49,7 @@ export function createConnection({ catalog, mount, onStatus, onSend, onUnconfirm
   }
 
   async function open() {
-    if (disposed || request || (socket && socket.readyState !== WebSocket.CLOSED)) return;
+    if (disposed || suspended || request || (socket && socket.readyState !== WebSocket.CLOSED)) return;
     clearTimeout(retryTimer);
     onStatus("connecting");
     if (!bootstrap) {
@@ -59,7 +62,7 @@ export function createConnection({ catalog, mount, onStatus, onSend, onUnconfirm
         });
         if (!response.ok) throw new Error("会话初始化失败");
         const data = await response.json();
-        if (disposed) return;
+        if (disposed || suspended || request !== controller) return;
         if (data.v !== 1 || typeof data.session_id !== "string" || !data.session_id
           || !catalog.types.scene.enum.includes(data.scene_id) || !data.features) {
           throw new Error("会话初始化响应不符合 v1 协议");
@@ -68,10 +71,10 @@ export function createConnection({ catalog, mount, onStatus, onSend, onUnconfirm
         session = mount(data, send);
         bootstrap = data;
       } catch {
-        if (!disposed) onStatus("offline", "会话初始化失败，可重试。");
+        if (!disposed && !suspended && request === controller) onStatus("offline", "会话初始化失败，可重试。");
         return;
       } finally {
-        request = undefined;
+        if (request === controller) request = undefined;
         clearTimeout(timeout);
       }
     }
@@ -116,8 +119,52 @@ export function createConnection({ catalog, mount, onStatus, onSend, onUnconfirm
     });
   }
 
+  function suspend() {
+    if (suspended) return;
+    suspended = true;
+    clearTimeout(retryTimer);
+    request?.abort();
+    request = undefined;
+    const previous = socket;
+    socket = undefined;
+    previous?.close();
+    session?.disconnect();
+  }
+
+  function dispose() {
+    if (disposed) return;
+    suspend();
+    disposed = true;
+    session?.dispose();
+    pending.clear();
+  }
+
+  async function end({ background = false } = {}) {
+    const sessionId = bootstrap?.session_id;
+    if (!sessionId || ended) return;
+    if (endRequest) return endRequest;
+    dispose();
+    const path = `/api/conversation-archive/${encodeURIComponent(sessionId)}/end`;
+    if (background && globalThis.navigator?.sendBeacon?.(path)) {
+      ended = true;
+      return;
+    }
+    endRequest = fetch(path, { method: "POST", keepalive: true })
+      .then((response) => {
+        if (!response.ok) throw new Error("会话结束尚未确认");
+        ended = true;
+      })
+      .finally(() => { endRequest = undefined; });
+    return endRequest;
+  }
+
   return {
-    open,
+    open, suspend, dispose, end,
+    resume() {
+      suspended = false;
+      return open();
+    },
+    canEnd() { return Boolean(bootstrap) && !endRequest && !ended; },
     submit(value) {
       const text = value.trim();
       if (!text || socket?.readyState !== WebSocket.OPEN) return false;
@@ -126,14 +173,6 @@ export function createConnection({ catalog, mount, onStatus, onSend, onUnconfirm
       pending.set(input_id, text);
       session.emit("input.text", { input_id, text });
       return true;
-    },
-    dispose() {
-      disposed = true;
-      clearTimeout(retryTimer);
-      request?.abort();
-      socket?.close();
-      session?.dispose();
-      pending.clear();
     },
   };
 }

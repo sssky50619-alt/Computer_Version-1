@@ -47,6 +47,9 @@
       </section>
       <div id="live-controls" hidden>
         <p id="connection-status" class="hint" role="status">等待会话连接</p>
+        <div id="safety-support" class="safety-guidance" role="region" aria-label="求助指引" hidden></div>
+        <p id="safety-notice" class="safety-guidance" role="status" aria-live="polite" aria-atomic="true"></p>
+        <p id="transcript" class="hint" aria-live="polite" hidden></p>
         <form id="conversation-form">
           <label for="conversation-input">给普绪喀发消息</label>
           <div class="conversation-row">
@@ -57,6 +60,7 @@
         <div class="buttons">
           <button id="interrupt" type="button" disabled>打断</button>
           <button id="reconnect" type="button" hidden>重新连接</button>
+          <button id="end-conversation" type="button" disabled>结束会话</button>
         </div>
         <div class="checks">
           <label><input id="speech-output" type="checkbox" disabled> 对白声音</label>
@@ -79,7 +83,6 @@
             <button id="discard" type="button">丢弃</button>
           </form>
         </section>
-        <p id="transcript" class="hint" aria-live="polite" hidden></p>
         <details class="session-details">
           <summary>联调时间轴</summary>
           <output id="timing-output" aria-live="polite"></output>

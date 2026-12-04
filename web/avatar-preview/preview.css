@@ -126,6 +126,15 @@ select {
   border-radius: 7px;
 }
 #device-status, #transcript { margin-top: 8px; overflow-wrap: anywhere; }
+.safety-guidance { margin: 0; }
+.safety-guidance:not(:empty) {
+  margin: .6rem 0;
+  padding: .6rem .8rem;
+  border-inline-start: .25rem solid #98600b;
+  background: #fff3d8;
+  color: #48320b;
+  overflow-wrap: anywhere;
+}
 .session-details { margin-top: 12px; color: #3b5149; font-size: .86rem; }
 
 #vision-panel {

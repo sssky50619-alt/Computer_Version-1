@@ -1,13 +1,16 @@
-export function createLivePanel({ submit, interrupt, reconnect, setVoice, setVoiceId, setSceneLock }) {
+export function createLivePanel({ submit, interrupt, reconnect, endConversation, setVoice, setVoiceId, setSceneLock }) {
   const input = document.querySelector("#conversation-input");
   const send = document.querySelector("#send-text");
   const stop = document.querySelector("#interrupt");
   const retry = document.querySelector("#reconnect");
+  const end = document.querySelector("#end-conversation");
   const speech = document.querySelector("#speech-output");
   const voiceOption = document.querySelector("#voice-option");
   const voice = document.querySelector("#voice-select");
   const lock = document.querySelector("#scene-lock");
   const status = document.querySelector("#connection-status");
+  const safetyNotice = document.querySelector("#safety-notice");
+  const support = document.querySelector("#safety-support");
   const transcript = document.querySelector("#transcript");
   const trace = document.querySelector("#live-trace");
   const latency = document.querySelector("#timing-output");
@@ -23,6 +26,7 @@ export function createLivePanel({ submit, interrupt, reconnect, setVoice, setVoi
   });
   stop.addEventListener("click", interrupt);
   retry.addEventListener("click", reconnect);
+  if (endConversation) end.addEventListener("click", endConversation);
   speech.addEventListener("change", async () => {
     const request = ++voiceRequest;
     speech.disabled = true;
@@ -44,6 +48,9 @@ export function createLivePanel({ submit, interrupt, reconnect, setVoice, setVoi
 
   return {
     setup(bootstrap) {
+      safetyNotice.textContent = "";
+      support.textContent = "";
+      support.hidden = true;
       tts = Boolean(bootstrap.features.tts);
       speech.checked = lock.checked = false;
       voice.replaceChildren(...(bootstrap.voices ?? []).map(({ id, name }) => new Option(name, id)));
@@ -52,17 +59,25 @@ export function createLivePanel({ submit, interrupt, reconnect, setVoice, setVoi
       voiceRequest += 1;
       timings.clear();
     },
-    connection(state, message) {
+    connection(state, message, canEnd = false) {
       online = state === "online";
       status.dataset.state = state;
       status.textContent = message ?? (online ? "会话已连接" : "正在连接会话");
       retry.hidden = state !== "offline";
       send.disabled = !online;
+      end.disabled = !canEnd;
+      input.disabled = state === "ending" || state === "ended" || state === "end-retry";
       speech.disabled = !online || !tts;
       voice.disabled = !online || !tts;
     },
     view(view, activeTurn) {
-      transcript.textContent = view.transcript ? "你的输入 · " + view.transcript : "";
+      const supportText = view.supportNotice?.text ?? "";
+      const safetyText = supportText ? "" : view.safetyNotice?.text ?? "";
+      if (safetyNotice.textContent !== safetyText) safetyNotice.textContent = safetyText;
+      if (support.textContent !== supportText) support.textContent = supportText;
+      support.hidden = !supportText;
+      const transcriptText = view.transcript ? "你的输入 · " + view.transcript : "";
+      if (transcript.textContent !== transcriptText) transcript.textContent = transcriptText;
       transcript.hidden = !view.transcript;
       stop.disabled = !view.connected || !activeTurn;
     },

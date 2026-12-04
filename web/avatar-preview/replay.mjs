@@ -18,6 +18,8 @@ export function createReplay() {
     playback: null,
     caption: "",
     notice: "",
+    safetyNotice: null,
+    supportNotice: null,
     cancelled: new Set(),
     sentences: new Map(),
   };
@@ -64,6 +66,17 @@ export function applyFrame(view, frame) {
   }
 
   switch (message.type) {
+    case "safety.notice": {
+      const phase = message.phase ?? "early";
+      if (!["early", "final"].includes(phase) || typeof message.input_id !== "string" || !message.input_id.trim()) break;
+      const slot = phase === "final" ? "supportNotice" : "safetyNotice";
+      if (message.active === true && typeof message.text === "string" && message.text.trim()) {
+        view[slot] = { inputId: message.input_id, text: message.text };
+      } else if (message.active === false && view[slot]?.inputId === message.input_id) {
+        view[slot] = null;
+      }
+      break;
+    }
     case "turn.state":
       if (message.state !== "speaking" || (view.turn === turn && view.playback)) {
         view.turn = turn;
